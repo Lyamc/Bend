@@ -321,14 +321,41 @@ def IO.join.go(-A: Type, chan: Chan(A), got: Maybe<&1, A>) -> IO(A):
 def IO.join(-A: Type, +chan: Chan(A)) -> IO(A):
   IO.bind(Maybe<&1, A>, A, Chan.recv(A, chan), IO.join.go(A, chan))
 
-# Some{x} if act answers x within ms milliseconds, else None{}. The loser
-# is not cancelled: it runs to its end before the program exits.
+def IO.within.deadline(-A: Type, result: Chan(Maybe<&1, A>),
+  got: Poll<&1, &1, Maybe<&1, Unit>, Unit>) -> IO(Unit):
+  match got:
+    case Ready{value}:
+      IO.pure(Unit, Unit{})
+    case Wait{rest}:
+      do IO<Unit>:
+        Result<&1, &1, Maybe<&1, A>, Unit> <- Chan.send(Maybe<&1, A>, result, None{})
+        return Unit{}
+
+def IO.within.go(-A: Type, ms: U32, won: IO(Maybe<&1, A>), zero: Bool) -> IO(Maybe<&1, A>):
+  match zero:
+    case True{}:
+      # A zero deadline still gives the action a turn before the timeout.
+      late = IO.bind(Unit, Maybe<&1, A>, IO.sleep(0), u => IO.pure(Maybe<&1, A>, None{}))
+      both = IO.bind(Chan(Maybe<&1, A>), Chan(Maybe<&1, A>), IO.fork(Maybe<&1, A>, won),
+        IO.fork.go(Maybe<&1, A>, late))
+      IO.bind(Chan(Maybe<&1, A>), Maybe<&1, A>, both, c => IO.join(Maybe<&1, A>, c))
+    case False{}:
+      # The deadline competes for the result on its own turn, as a sleep would.
+      do IO<Maybe<&1, A>>:
+        +cancel : Chan(Unit) <- Chan.new(Unit, 0)
+        +result : Chan(Maybe<&1, A>) <- IO.fork(Maybe<&1, A>, won)
+        IO.spawn(Unit, IO.bind(Poll<&1, &1, Maybe<&1, Unit>, Unit>, Unit,
+          Chan.try_recv(Unit, cancel, ms), IO.within.deadline(A, result)))
+        got : Maybe<&1, A> <- IO.join(Maybe<&1, A>, result)
+        Chan.close(Unit, cancel)
+        return got
+
+# Some{x} if act answers x within ms milliseconds, else None{}. After a
+# timeout, the action still runs to its end before the program exits.
 def IO.within(-A: Type, ms: U32, act: IO(A)) -> IO(Maybe<&1, A>):
+  +timeout = ms
   won = IO.bind(A, Maybe<&1, A>, act, x => IO.pure(Maybe<&1, A>, Some{x}))
-  late = IO.bind(Unit, Maybe<&1, A>, IO.sleep(ms), u => IO.pure(Maybe<&1, A>, None{}))
-  both = IO.bind(Chan(Maybe<&1, A>), Chan(Maybe<&1, A>), IO.fork(Maybe<&1, A>, won),
-    IO.fork.go(Maybe<&1, A>, late))
-  IO.bind(Chan(Maybe<&1, A>), Maybe<&1, A>, both, c => IO.join(Maybe<&1, A>, c))
+  IO.within.go(A, timeout, won, U32.is_zero(timeout))
 
 # Modes: "r" reads, "r+" reads and writes without creating or truncating,
 # "w" creates or truncates, "a" appends or creates, "x" creates exclusively.
@@ -559,6 +586,17 @@ def Window.fullscreen(window: Window, on: Bool) ->
   IO(Window & Result<&1, &1, U32 & String, Unit>):
   import "./effs/window.c"
   import "./effs/window_fullscreen.js"
+
+# The window's image pixels per point. On, the image takes the display's
+# own pixels, width x s by height x s for the answer s (2 on a Retina
+# display), and Press, Move, Look, Scroll's position and a trackpad's
+# Scroll deltas come in them (a wheel's stay notches); off, s is 1, as
+# Window.open makes it. A window moved to a display of another scale, or
+# made fullscreen, keeps its image's size, resampled, until asked again. An
+# image that would pass 16384 a side answers 1, as do X11 and the JS lane.
+def Window.scale(window: Window, on: Bool) -> IO(Window & U32):
+  import "./effs/window.c"
+  import "./effs/window_scale.js"
 
 def Window.close(window: Window) -> IO(Unit):
   import "./effs/window.c"
@@ -2485,9 +2523,9 @@ def Nat.read.go(s, acc):
       Nat.read.if(t, acc, d, U32.is_lt(d, 10))
 
 # 2^48-1 is the text 281474976710655. Past leading zeros, fewer than
-# fifteen characters fit, more do not, and fifteen compare as text;
-# Nat.read.go still refuses a non-digit. The gate is a def, not a
-# Bool.pick: an argument is built before the call, and reading a string
+# fifteen characters fit, the sixteenth rules it out, and exactly fifteen
+# compare as text. Nat.read.go still refuses a non-digit. The gate is a def,
+# not a Bool.pick: an argument is built before the call, and reading a string
 # that does not fit would build a Nat past the bound. A law that reads
 # "7" never builds the unary nat (each digit once divided it).
 def Nat.read.trim(s: String) -> String:
@@ -2497,10 +2535,28 @@ def Nat.read.trim(s: String) -> String:
     case t:
       t
 
+def Nat.read.len_cmp(s: String, limit: Nat) -> Cmp:
+  match s limit:
+    case SNil{} 0n:
+      EQ{}
+    case SNil{} 1n+p:
+      LT{}
+    case SCon{h, t} 0n:
+      GT{}
+    case SCon{h, t} 1n+p:
+      Nat.read.len_cmp(t, p)
+
+def Nat.read.fits.cmp(s: String, size: Cmp) -> Bool:
+  match size:
+    case LT{}:
+      True{}
+    case EQ{}:
+      String.is_le(s, "281474976710655")
+    case GT{}:
+      False{}
+
 def Nat.read.fits(+s: String) -> Bool:
-  +n = String.length(s)
-  Bool.or(Nat.is_lt(n, 15n),
-    Bool.and(Nat.is_eq(n, 15n), String.is_le(s, "281474976710655")))
+  Nat.read.fits.cmp(s, Nat.read.len_cmp(s, 15n))
 
 def Nat.read.gate(+s: String, ok: Bool) -> Maybe<&2, Nat>:
   match ok:
@@ -2903,18 +2959,18 @@ def Array.show.go(
   match n:
     case 0n:
       (a, x) = r
-      f(s, x) ++ "]"
+      f("[", x) ++ s
     case 1n+p:
       (a, x) = r
-      +j = U32.inc(i)
-      Array.show.go(~T, ~f, p, j, f(s, x) ++ ", ", Array.get(T, a, j))
+      +j = U32.sub(i, 1)
+      Array.show.go(~T, ~f, p, j, f(", ", x) ++ s, Array.get(T, a, j))
 
 def Array.show.at(
   ~T: Data, ~f: String -> T -> String, an: Array<T> & U32
 ) -> String:
   (a, +n) = an
-  Array.show.go(~T, ~f, U32.to_nat(U32.sub(n, 1)), 0, "[",
-    Array.get(T, a, 0))
+  +i = U32.sub(n, 1)
+  Array.show.go(~T, ~f, U32.to_nat(i), i, "]", Array.get(T, a, i))
 
 def Array.show(~T: Data, ~f: String -> T -> String, a: Array<T>) -> String:
   Array.show.at(~T, ~f, Array.size(T, a))

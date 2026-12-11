@@ -208,6 +208,7 @@ def add_zero(x):
 # References
 
 - Guide: [GUIDE.md](guide/GUIDE.md), also printed by `bend guide`.
+- Effects: [EFFECTS.md](guide/EFFECTS.md), custom effects in C and JS, and how to build the C that `-o x.c` emits.
 - Demos: [demos/](demos), apps, servers and proofs, each with its `LAWS.bend`.
 - Base: [base.bend](bend2/base.bend), the base library, also printed by `bend base`.
 - Paper: [BendTT: An Affine Dependent Type Theory](paper/BendTT.pdf).
@@ -238,6 +239,8 @@ def add_zero(x):
 - Computed matches (`match f(x)`) aren't supported. Must split it manually.
 - There is no syntax for if-then-else: a branch is a match on True and False.
 - Numbers are Nat, U32 and F32 only: no U64, I64 or F64 (Metal has no f64).
+- Compiled Nat arithmetic stops the program if a result exceeds 2^48-1.
+  See WONTFIX.txt.
 - F32 is axiomatic: nothing about floating point can be proven.
 - Strings are linked lists of characters, so text processing is slow.
 - Base is small: expect to write helpers other languages ship built in.
