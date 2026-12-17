@@ -49,3 +49,8 @@ lines its run must print, and the gates run on the mini cluster.
                         (the executables per platform) and the droplet ops;
                         gates/ping.ts and gen_charts.ts read it there (or at
                         $SITE_REPO)
+
+Windows subprocess rule: always spawn compilers and external tools (`clang`,
+`vswhere`, `lean`, `sh`, etc.) headlessly with `windowsHide: true` and never
+`detached: true` on `win32` (which forces `CREATE_NEW_CONSOLE` and flashes
+terminal windows).

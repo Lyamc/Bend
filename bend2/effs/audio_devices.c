@@ -13,8 +13,10 @@
 
 #ifdef __OBJC__
 #import <AudioToolbox/AudioToolbox.h>
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 #include <alsa/asoundlib.h>
+#elif defined(__ANDROID__)
+#include <aaudio/AAudio.h>
 #elif defined(_WIN32)
 #pragma push_macro("FAR")
 #pragma push_macro("NEAR")
@@ -33,10 +35,12 @@ typedef struct {
   float        pcm[IO_RING * 2];
 #ifdef __OBJC__
   AudioUnit    unit;
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
   snd_pcm_t*   unit;
   pthread_t    pump;
   _Atomic(u32) done;
+#elif defined(__ANDROID__)
+  AAudioStream* unit;
 #elif defined(_WIN32)
   HWAVEOUT     unit;
   pthread_t    pump;
@@ -134,7 +138,7 @@ static void io_ring_free(IoRing* p) {
   free(p);
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 
 // A thread feeds the default ALSA device 256 frames at a time (a
 // write blocks until the device has room, so the ring drains at the
@@ -370,6 +374,50 @@ static void io_ring_free(IoRing* p) {
       pthread_join(p->pump, NULL);
     }
     waveOutClose(p->unit);
+  }
+  free(p);
+}
+
+#elif defined(__ANDROID__)
+
+// AAudio pulls the ring on its own high-priority thread.
+static aaudio_data_callback_result_t io_ring_pump(AAudioStream* stream,
+  void* ctx, void* data, int32_t frames) {
+  (void)stream;
+  io_ring_pull((IoRing*)ctx, (float*)data, frames > 0 ? (u32)frames : 0);
+  return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+static u32 io_ring_start(IoRing* p, u32 rate) {
+  AAudioStreamBuilder* b = NULL;
+  if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) {
+    return ENODEV;
+  }
+  AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
+  AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
+  AAudioStreamBuilder_setChannelCount(b, 2);
+  AAudioStreamBuilder_setSampleRate(b, (int32_t)rate);
+  AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+  AAudioStreamBuilder_setDataCallback(b, io_ring_pump, p);
+  aaudio_result_t r = AAudioStreamBuilder_openStream(b, &p->unit);
+  AAudioStreamBuilder_delete(b);
+  if (r != AAUDIO_OK || p->unit == NULL) {
+    p->unit = NULL;
+    return ENODEV;
+  }
+  if (AAudioStream_requestStart(p->unit) != AAUDIO_OK) {
+    AAudioStream_close(p->unit);
+    p->unit = NULL;
+    return ENODEV;
+  }
+  return 0;
+}
+
+static void io_ring_free(IoRing* p) {
+  if (p->unit != NULL) {
+    AAudioStream_requestStop(p->unit);
+    AAudioStream_close(p->unit);
+    p->unit = NULL;
   }
   free(p);
 }

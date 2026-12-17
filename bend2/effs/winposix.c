@@ -177,6 +177,9 @@ static int pthread_join(pthread_t t, void** ret) {
 #ifndef SA_NODEFER
 #define SA_NODEFER 4
 #endif
+#ifndef SA_SIGINFO
+#define SA_SIGINFO 8
+#endif
 #ifndef SIG_IGN
 #define SIG_IGN ((void*)1)
 #endif
@@ -189,8 +192,14 @@ typedef struct {
   size_t ss_size;
 } stack_t;
 
+typedef struct {
+  int   si_signo;
+  void* si_addr;
+} siginfo_t;
+
 struct sigaction {
   void (*sa_handler)(int);
+  void (*sa_sigaction)(int, siginfo_t*, void*);
   int sa_flags;
 };
 
@@ -403,6 +412,9 @@ static int win_sig_on = 0;
 #define WIN_FIFO_BIT 0x40000000u
 // A /dev/zero fd: reads answer zeros, writes vanish, as on Linux.
 #define WIN_ZERO_BIT 0x20000000u
+// A Winsock socket wrapped with _open_osfhandle; tracked explicitly so a
+// recycled kernel handle reused by _open() is never mistaken for a socket.
+#define WIN_SOCK_BIT 0x10000000u
 #ifndef S_ISREG
 #define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
 #endif
@@ -977,10 +989,16 @@ static int win_open(const char* path, int flags, ...) {
 }
 
 static int win_close(int fd) {
+  if ((unsigned)fd < 65536u) {
+    win_file_flags[fd] = 0;
+  }
   return _close(fd);
 }
 
 static int win_is_sock(int fd) {
+  if ((unsigned)fd < 65536u) {
+    return (win_file_flags[fd] & WIN_SOCK_BIT) != 0;
+  }
   SOCKET s = (SOCKET)_get_osfhandle(fd);
   int t = 0;
   int n = sizeof t;
@@ -1079,6 +1097,9 @@ static int win_sockfd(SOCKET s) {
     closesocket(s);
     errno = EMFILE;
     return -1;
+  }
+  if ((unsigned)fd < 65536u) {
+    win_file_flags[fd] = WIN_SOCK_BIT;
   }
   return fd;
 }
@@ -1285,13 +1306,13 @@ static int fcntl(int fd, int cmd, ...) {
   va_end(ap);
   if (cmd == F_GETFL) {
     unsigned f = fd >= 0 && (unsigned)fd < 65536u ? win_file_flags[fd] : 0;
-    return (int)(f & ~(WIN_FIFO_BIT | WIN_ZERO_BIT));
+    return (int)(f & ~(WIN_FIFO_BIT | WIN_ZERO_BIT | WIN_SOCK_BIT));
   }
   if (cmd == F_SETFL) {
     if (fd >= 0 && (unsigned)fd < 65536u) {
-      unsigned keep = win_file_flags[fd] & (WIN_FIFO_BIT | WIN_ZERO_BIT);
+      unsigned keep = win_file_flags[fd] & (WIN_FIFO_BIT | WIN_ZERO_BIT | WIN_SOCK_BIT);
       win_file_flags[fd] = (unsigned)arg | keep;
-      if (keep) {
+      if (keep & (WIN_FIFO_BIT | WIN_ZERO_BIT)) {
         DWORD mode = (arg & O_NONBLOCK) ? PIPE_NOWAIT : PIPE_WAIT;
         SetNamedPipeHandleState((HANDLE)_get_osfhandle(fd), &mode, NULL, NULL);
         return 0;

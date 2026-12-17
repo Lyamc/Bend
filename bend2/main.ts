@@ -68,7 +68,9 @@ Read the guide (\`bend guide\`) before writing Bend code.
 
 const BASE = Bend.BASE_BEND;
 
-const GUIDE = path.join(Bend.BEND_DIR, "..", "guide");
+const GUIDE = fs.existsSync(path.join(Bend.BEND_DIR, "guide"))
+  ? path.join(Bend.BEND_DIR, "guide")
+  : path.join(Bend.BEND_DIR, "..", "guide");
 
 const ORIGIN = process.env.BEND_ORIGIN ?? "https://bend-lang.com";
 
@@ -183,7 +185,7 @@ function cli_update(): void {
     + "/install.sh) && printf '%s\\n' \"$s\" | sh";
   cli_say(2, cmd + "\n");
   process.exitCode = child.spawnSync("sh", ["-c", cmd],
-    { stdio: "inherit" }).status ?? 1;
+    { stdio: "inherit", windowsHide: true }).status ?? 1;
 }
 
 // check is the whole telemetry: once a day, a GET of /check?v=&os=&arch=
@@ -433,12 +435,18 @@ function output_conflicts(out: string, ins: Set<string>): boolean {
 let STEP: child.ChildProcess | undefined;
 let STOP: NodeJS.Signals | undefined;
 
-// step_kill signals the step in flight and all it started: a step leads a
-// process group of its own (clang compiles in a child of the one bend runs).
+// step_kill signals the step in flight and all it started: on POSIX a step
+// leads a process group of its own (clang compiles in a child of the one bend
+// runs). On Windows detached: true creates a visible console window, so we
+// keep the child attached and kill STEP directly.
 function step_kill(sig: NodeJS.Signals): void {
   try {
     if (STEP?.pid !== undefined) {
-      process.kill(-STEP.pid, sig);
+      if (process.platform === "win32") {
+        STEP.kill(sig);
+      } else {
+        process.kill(-STEP.pid, sig);
+      }
     }
   } catch {}
 }
@@ -542,7 +550,7 @@ function cc_find(gpu: boolean): string {
 // port already needs and drops clang's own builtins library, which the MSYS2
 // package ships only for its GNU triple.
 function win_msvc_flags(cc: string): string[] {
-  const got = child.spawnSync(cc, ["-dumpmachine"], { encoding: "utf8" });
+  const got = child.spawnSync(cc, ["-dumpmachine"], { encoding: "utf8", windowsHide: true });
   const triple = `${got.stdout ?? ""}`.trim();
   if (triple === "" || /windows-msvc/i.test(triple)) {
     return [];
@@ -565,7 +573,7 @@ function msvc_lib(): string | undefined {
     "Microsoft Visual Studio", "Installer", "vswhere.exe");
   if (fs.existsSync(vs)) {
     const got = child.spawnSync(vs, ["-latest", "-property", "installationPath"],
-      { encoding: "utf8" });
+      { encoding: "utf8", windowsHide: true });
     const root = `${got.stdout ?? ""}`.trim();
     const tools = path.join(root, "VC", "Tools", "MSVC");
     const names = root !== "" && fs.existsSync(tools) ? fs.readdirSync(tools) : [];
@@ -620,7 +628,7 @@ function android_cc(): string {
 // includes. On Windows the generated C pulls ws2_32, user32, gdi32 and winmm
 // with pragma comment, and the link gets a 256 MiB stack. --target android
 // cross-builds a PIE for a phone instead: arm64 unless the name says
-// android-x86_64 or android-arm, the NDK's clang at API 21, and no X11, ALSA
+// android-x86_64 or android-arm, the NDK's clang at API 28, and no X11, ALSA
 // or GPU lane (a ! runs on the phone's cores).
 // The GPU program's build runs without the user's $BENDRTS.
 async function cli_build(bin: string, file: string): Promise<void> {
@@ -637,9 +645,10 @@ async function cli_build(bin: string, file: string): Promise<void> {
   }
   const triple= abi[build_target] ?? "";
   const droid = triple !== "";
-  if (droid && (c.includes("#include <X11/") || c.includes("#include <alsa/"))) {
-    cli_fail("the window and audio effects have no Android backend yet");
-  }
+  // Android has its own window (ANativeWindow) and audio (AAudio) backends in
+  // window.c and audio.c; a program that needs X11 or ALSA fails in the NDK's
+  // headers instead of here, since the source text carries every platform's
+  // branch.
   const cuda  = [process.env.CUDA_HOME, process.env.CUDA_PATH,
     "/usr/local/cuda", "/opt/cuda"]
     .find(d => d && fs.existsSync(path.join(d, "include", "nvrtc.h"))) ?? "";
@@ -657,13 +666,22 @@ async function cli_build(bin: string, file: string): Promise<void> {
     ? ["-x", "objective-c", "-fobjc-arc", "-fmodules"] : [];
   const libs  = win || droid ? [] : [["X11", "X11", "dl"], ["alsa", "asound"]].flatMap(([h, ...ls]) =>
     !mac && c.includes("#include <" + h + "/") ? ls.map((l) => "-l" + l) : []);
+  // Android's window and audio backends live in libandroid and libaaudio.
+  const droidLibs = droid ? [
+    ...(c.includes("#include <aaudio/") ? ["-laaudio"] : []),
+    ...(c.includes("#include <android/native_window.h>") ? ["-landroid"] : []),
+  ] : [];
   const out   = win && !droid && !/\.[A-Za-z0-9]+$/.test(bin) ? bin + ".exe" : bin;
   const cpu = [...objc,
-    ...(droid ? ["--target=" + triple + "21"] : win ? win_msvc_flags(cc) : []),
-    "-std=c11", "-O3", file,
+    ...(droid ? ["--target=" + triple + "28"] : win ? win_msvc_flags(cc) : []),
+    "-std=c11", ...(droid ? ["-O1"] : ["-O3"]), file,
+    // The host work loop is one huge function. Windows reserves 256 MiB.
+    // Android -O3 spins in smb_close after a good first range, so the
+    // phone build stays at -O1. The stack reservation stays; it was not
+    // the seek crash.
     ...(win && !droid ? ["-Wl,/STACK:268435456"]
-      : droid ? ["-lm"] : ["-lpthread", "-lm"]),
-    ...libs, "-o", path.resolve(out)];
+      : droid ? ["-Wl,-z,stack-size=268435456", "-lm"] : ["-lpthread", "-lm"]),
+    ...libs, ...droidLibs, "-o", path.resolve(out)];
   const gpu = mac ? ["-DBEND_METAL=1", ...cpu]
     : ["-DBEND_CUDA=1", "-I" + path.join(cuda, "include"),
       "-L" + path.join(cuda, win ? "lib/x64" : "lib64"),
@@ -678,7 +696,8 @@ async function cli_build(bin: string, file: string): Promise<void> {
   const steps: [string, string[]][] = bangs
     ? [[cc, gpu], [path.resolve(out), ["+RTS", "--gpu-build"]]] : [[cc, cpu]];
   for (const [cmd, args] of steps) {
-    const run = child.spawn(cmd, args, { stdio: "inherit", detached: true,
+    const run = child.spawn(cmd, args, { stdio: "inherit", detached: !win,
+      windowsHide: true,
       env: { ...process.env, BENDRTS: "", TMPDIR: path.dirname(file) } });
     STEP = run;
     const code = await new Promise((done) =>
@@ -975,7 +994,7 @@ async function cli_login(): Promise<string> {
   try {
     Bun.spawn(process.platform === "darwin" ? ["open", st.verify_url]
       : process.platform === "win32" ? ["cmd", "/c", "start", "", st.verify_url]
-      : ["xdg-open", st.verify_url], { stdout: "ignore", stderr: "ignore" });
+      : ["xdg-open", st.verify_url], { stdout: "ignore", stderr: "ignore", windowsHide: true });
   } catch {}
   const until = Date.parse(st.expires_at ?? "") || Date.now() + 600000;
   while (Date.now() < until) {

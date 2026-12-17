@@ -48,21 +48,91 @@ static void chan_link(Env e, ChanRow* row, Term node) {
 }
 
 static IoWork* chan_tail(ChanRow* row) {
-  return (IoWork*)(uintptr_t)io_hand_v(row->wait);
+  if (row->wait == 0) {
+    return NULL;
+  }
+  IoWork* w = (IoWork*)(uintptr_t)io_hand_v(row->wait);
+  // next belongs to the run queue. A woken task still has that link, and
+  // qnext is cleared. A stale wait pointing at it must not be followed.
+  if (w == NULL || w->qnext == NULL) {
+    row->wait = 0;
+    return NULL;
+  }
+  return w;
+}
+
+static IoWork* chan_head(ChanRow* row) {
+  IoWork* t = chan_tail(row);
+  return t == NULL ? NULL : t->qnext;
 }
 
 static void chan_queue(ChanRow* row, IoWork* tail) {
   row->wait = tail == NULL ? 0 : io_hand((u64)(uintptr_t)tail);
 }
 
+// Waiter ring uses qnext/qprev. next/prev stay with the run queue and the
+// poller, so a parked socket cannot be spliced into a channel.
+static void chan_push(IoWork** q, IoWork* a) {
+  IoWork* tail = *q;
+  if (tail == NULL || tail->qnext == NULL) {
+    a->qnext = a;
+    a->qprev = a;
+    *q = a;
+    return;
+  }
+  IoWork* head = tail->qnext;
+  a->qnext = head;
+  a->qprev = tail;
+  tail->qnext = a;
+  head->qprev = a;
+  *q = a;
+}
+
+static IoWork* chan_pop(IoWork** q) {
+  IoWork* tail = *q;
+  IoWork* a = tail->qnext;
+  if (a == tail) {
+    *q = NULL;
+  } else {
+    tail->qnext = a->qnext;
+    a->qnext->qprev = tail;
+  }
+  a->qnext = NULL;
+  a->qprev = NULL;
+  return a;
+}
+
+// A channel wake must not leave the activation on the poller. io_push
+// rewrites next/prev, and a node still on io_park then cycles the scheduler.
+static void chan_leave_poller(IoWork* w) {
+  IoWork* p = io_park;
+  if (p == NULL) {
+    return;
+  }
+  IoWork* a = p;
+  do {
+    IoWork* n = a->next;
+    if (a == w) {
+      io_park_cut(w);
+      return;
+    }
+    a = n;
+  } while (a != NULL && a != p);
+}
+
 // Removes w from a row's doubly linked waiter ring. *q is the tail.
 static void chan_cut(IoWork** q, IoWork* w) {
-  IoWork* p = w->prev;
-  p->next = w->next;
-  w->next->prev = p;
-  if (*q == w) {
-    *q = p != w ? p : NULL;
+  if (w->qnext == NULL || w->qnext == w) {
+    *q = NULL;
+  } else {
+    w->qprev->qnext = w->qnext;
+    w->qnext->qprev = w->qprev;
+    if (*q == w) {
+      *q = w->qprev;
+    }
   }
+  w->qnext = NULL;
+  w->qprev = NULL;
 }
 
 // A try_ waiter's timer (hand: the waiter; data: its owned row), parked on
@@ -74,6 +144,7 @@ static Term chan_late(Env e, IoWork* t) {
   chan_cut(&queue, w);
   chan_queue(row, queue);
   w->item = chan_wait(e, w->item);
+  chan_leave_poller(w);
   io_push(&io_runs, w);
   term_drop(e, (Term)w->hand);
   free(t);
@@ -96,9 +167,7 @@ static Term chan_park(ChanRow* row, IoWork* w, Term hand, Term item, u64 at) {
     w->made = (intptr_t)t;
   }
   IoWork* queue = chan_tail(row);
-  w->prev = queue == NULL ? w : queue;
-  io_push(&queue, w);
-  w->next->prev = w;
+  chan_push(&queue, w);
   chan_queue(row, queue);
   return IO_PARK;
 }
@@ -106,18 +175,27 @@ static Term chan_park(ChanRow* row, IoWork* w, Term hand, Term item, u64 at) {
 // Wakes the first waiter with x, as Ready{x} if try_ (cutting its timer).
 static Term chan_wake(Env e, ChanRow* row, Term x) {
   IoWork* queue = chan_tail(row);
-  IoWork* a = io_pop(&queue);
-  if (queue != NULL) {
-    queue->next->prev = queue;
+  if (queue == NULL) {
+    return x;
   }
+  IoWork* a = chan_pop(&queue);
   chan_queue(row, queue);
   Term    item = a->item;
-  if (a->made != 0) {
-    io_park_cut((IoWork*)a->made);
-    free((IoWork*)a->made);
-    x = io_box(e, CID(Ready), x);
+  // made is also effect scratch (a byte count, fd, or port). A second
+  // range on Android woke a waiter whose made was 0x49 and faulted by
+  // using that integer as a timer pointer. A real timer is an aligned
+  // allocation, never a small integer.
+  {
+    uintptr_t tp = (uintptr_t)a->made;
+    if (tp > 0xfff && (tp & (sizeof(void*) - 1)) == 0) {
+      io_park_cut((IoWork*)a->made);
+      free((IoWork*)a->made);
+      a->made = 0;
+      x = io_box(e, CID(Ready), x);
+    }
   }
   a->item = x;
+  chan_leave_poller(a);
   io_push(&io_runs, a);
   term_drop(e, (Term)a->hand);
   return item;
@@ -132,7 +210,7 @@ static Term chan_take(Env e, ChanRow* row) {
   if (row->size == 0) {
     row->tail = 0;
   }
-  if (row->wait != 0) {
+  if (chan_head(row) != NULL) {
     e.mem[loc] = chan_wake(e, row, chan_done(e));
     e.mem[loc + 1] = 0;
     chan_link(e, row, node);
@@ -145,8 +223,12 @@ static Term chan_take(Env e, ChanRow* row) {
 // Parked receivers answer None{}, parked senders Fail{value}.
 static void chan_shut(Env e, ChanRow* row) {
   row->shut = 1;
-  while (row->wait != 0) {
-    Term item = chan_tail(row)->next->item;
+  for (;;) {
+    IoWork* h = chan_head(row);
+    if (h == NULL) {
+      break;
+    }
+    Term item = h->item;
     chan_wake(e, row, item == TERM_HOLE ? chan_none
       : io_box(e, CID(Fail), item));
   }
@@ -157,7 +239,8 @@ static Term chan_put(Env e, ChanRow* row, Term v) {
   if (row->shut) {
     return io_box(e, CID(Fail), v);
   }
-  if (row->wait != 0 && chan_tail(row)->next->item == TERM_HOLE) {
+  IoWork* head = chan_head(row);
+  if (head != NULL && head->item == TERM_HOLE) {
     chan_wake(e, row, chan_some(e, v));
     return chan_done(e);
   }
@@ -177,7 +260,8 @@ static Term chan_get(Env e, ChanRow* row) {
     Term v = chan_take(e, row);
     return chan_some(e, v);
   }
-  if (row->wait != 0 && chan_tail(row)->next->item != TERM_HOLE) {
+  IoWork* head = chan_head(row);
+  if (head != NULL && head->item != TERM_HOLE) {
     return chan_some(e, chan_wake(e, row, chan_done(e)));
   }
   if (row->shut) {

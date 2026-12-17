@@ -13,8 +13,10 @@
 
 #ifdef __OBJC__
 #import <AudioToolbox/AudioToolbox.h>
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 #include <alsa/asoundlib.h>
+#elif defined(__ANDROID__)
+#include <aaudio/AAudio.h>
 #elif defined(_WIN32)
 #pragma push_macro("FAR")
 #pragma push_macro("NEAR")
@@ -33,10 +35,15 @@ typedef struct {
   float        pcm[IO_RING * 2];
 #ifdef __OBJC__
   AudioUnit    unit;
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
   snd_pcm_t*   unit;
   pthread_t    pump;
   _Atomic(u32) done;
+#elif defined(__ANDROID__)
+  AAudioStream* unit;
+  AAudioStream* in;
+  _Atomic(u64) cap_read, cap_written;
+  float        cap[IO_RING * 2];
 #elif defined(_WIN32)
   HWAVEOUT     unit;
   pthread_t    pump;
@@ -134,7 +141,7 @@ static void io_ring_free(IoRing* p) {
   free(p);
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 
 // A thread feeds the default ALSA device 256 frames at a time (a
 // write blocks until the device has room, so the ring drains at the
@@ -374,6 +381,104 @@ static void io_ring_free(IoRing* p) {
   free(p);
 }
 
+#elif defined(__ANDROID__)
+
+// AAudio pulls the output ring and fills the capture ring on its own
+// high-priority threads.
+static aaudio_data_callback_result_t io_ring_pump(AAudioStream* stream,
+  void* ctx, void* data, int32_t frames) {
+  (void)stream;
+  io_ring_pull((IoRing*)ctx, (float*)data, frames > 0 ? (u32)frames : 0);
+  return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+static u32 io_ring_start(IoRing* p, u32 rate) {
+  AAudioStreamBuilder* b = NULL;
+  if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) {
+    return ENODEV;
+  }
+  AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
+  AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
+  AAudioStreamBuilder_setChannelCount(b, 2);
+  AAudioStreamBuilder_setSampleRate(b, (int32_t)rate);
+  AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+  AAudioStreamBuilder_setDataCallback(b, io_ring_pump, p);
+  aaudio_result_t r = AAudioStreamBuilder_openStream(b, &p->unit);
+  AAudioStreamBuilder_delete(b);
+  if (r != AAUDIO_OK || p->unit == NULL) {
+    p->unit = NULL;
+    return ENODEV;
+  }
+  if (AAudioStream_requestStart(p->unit) != AAUDIO_OK) {
+    AAudioStream_close(p->unit);
+    p->unit = NULL;
+    return ENODEV;
+  }
+  return 0;
+}
+
+// the microphone's frames into the capture ring
+static aaudio_data_callback_result_t io_cap_pump(AAudioStream* stream,
+  void* ctx, void* data, int32_t frames) {
+  (void)stream;
+  IoRing* p = (IoRing*)ctx;
+  if (frames > 0) {
+    u32 n = (u32)frames;
+    u64 w = atomic_load_explicit(&p->cap_written, memory_order_relaxed);
+    u64 r = atomic_load_explicit(&p->cap_read, memory_order_acquire);
+    if (w - r + n <= IO_RING) {
+      u32 at = (u32)(w % IO_RING);
+      u32 first = n < IO_RING - at ? n : IO_RING - at;
+      memcpy(p->cap + at * 2, (float*)data, first * 8);
+      memcpy(p->cap, (float*)data + first * 2, (n - first) * 8);
+      atomic_store_explicit(&p->cap_written, w + n, memory_order_release);
+    }
+  }
+  return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+static u32 io_capture_start(IoRing* p, const char* name, u32 rate) {
+  AAudioStreamBuilder* b = NULL;
+  if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) {
+    return ENODEV;
+  }
+  AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
+  AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
+  AAudioStreamBuilder_setChannelCount(b, 2);
+  AAudioStreamBuilder_setSampleRate(b, (int32_t)rate);
+  AAudioStreamBuilder_setDataCallback(b, io_cap_pump, p);
+  aaudio_result_t r = AAudioStreamBuilder_openStream(b, &p->in);
+  AAudioStreamBuilder_delete(b);
+  if (r != AAUDIO_OK || p->in == NULL) {
+    p->in = NULL;
+    return ENODEV;
+  }
+  if (AAudioStream_requestStart(p->in) != AAUDIO_OK) {
+    AAudioStream_close(p->in);
+    p->in = NULL;
+    return ENODEV;
+  }
+  return 0;
+}
+
+static void io_capture_free(IoRing* p) {
+  if (p->in != NULL) {
+    AAudioStream_requestStop(p->in);
+    AAudioStream_close(p->in);
+    p->in = NULL;
+  }
+}
+
+static void io_ring_free(IoRing* p) {
+  io_capture_free(p);
+  if (p->unit != NULL) {
+    AAudioStream_requestStop(p->unit);
+    AAudioStream_close(p->unit);
+    p->unit = NULL;
+  }
+  free(p);
+}
+
 #else
 
 static u32 io_ring_start(IoRing* p, u32 rate) {
@@ -444,7 +549,7 @@ static void __attribute__((constructor)) audio_close_use(void) {
 
 #endif
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ANDROID__)
 static u32 io_capture_start(IoRing* p, const char* name, u32 rate) {
   return ENOTSUP;
 }

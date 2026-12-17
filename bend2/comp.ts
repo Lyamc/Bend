@@ -2674,7 +2674,7 @@ function c_ids(src: string, m = "", use?: (p: string, k: Name) => void): string 
 
 function effect_src(k: Name, tld: Bend.Def & { i: string[] }): void {
   const miss = FL.js ? "a foreign def without a .js import: " : "no .c import: ";
-  const path = fs.realpathSync(tld.i.find((x) =>
+  const path = Bend.path_real(tld.i.find((x) =>
     x.endsWith(FL.js ? ".js" : ".c")) ?? die(miss + Bend.name_key(k)));
   const m = tld.m ?? "";
   const seen = FL.effs.get(path);
@@ -3174,6 +3174,7 @@ ${WINPOSIX}
 #include <stdatomic.h>
 #include <unistd.h>
 #include <signal.h>
+#include <ucontext.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <poll.h>
@@ -3253,7 +3254,7 @@ ${WINPOSIX}
 #define LOCK(l)    while (__atomic_exchange_n(&(l), 1, __ATOMIC_ACQUIRE)) {}
 #define UNLOCK(l)  __atomic_store_n(&(l), 0, __ATOMIC_RELEASE)
 #endif
-#if DEVICE || defined(_WIN32)
+#if DEVICE || defined(_WIN32) || defined(__ANDROID__)
 #define WL_CASE(F) case F: {
 #define WL_OPEN    {
 #define WL_JMP(F)  { fid = (F); break; }
@@ -3609,11 +3610,23 @@ static void err_post(u64* H, u32 code) {
 
 #define err_spun(e, n) 0
 
-// Flush if free, report the fault, then re-raise its signal.
-static void err_trap(int sig) {
-  static const char line[] = ${JSON.stringify(`bend: ${ERRS[7]}\n`)};
+// Flush if free, report the fault address, then re-raise its signal.
+static void err_trap(int sig, siginfo_t* si, void* raw) {
+  uintptr_t pc = 0, lr = 0, sp = 0;
+#if defined(__aarch64__)
+  ucontext_t* uc = raw;
+  pc = uc->uc_mcontext.pc;
+  lr = uc->uc_mcontext.regs[30];
+  sp = uc->uc_mcontext.sp;
+#else
+  (void)raw;
+#endif
+  char buf[160];
+  int n = snprintf(buf, sizeof buf,
+    "bend: fault sig=%d addr=%p pc=%p lr=%p sp=%p\n",
+    sig, si != NULL ? si->si_addr : 0, (void*)pc, (void*)lr, (void*)sp);
   if (err_claim() && ftrylockfile(stdout) == 0) fflush(stdout);
-  if (write(2, line, sizeof line - 1)) {}
+  if (n > 0 && write(2, buf, (size_t)n)) {}
   signal(sig, SIG_DFL);
   raise(sig);
 }
@@ -4314,7 +4327,7 @@ ${spins}
 // Work
 // ====
 
-#if !DEVICE && !defined(_WIN32)
+#if !DEVICE && !defined(_WIN32) && !defined(__ANDROID__)
 #undef  WL_SPIN
 #undef  WL_SPUN
 #undef  WL_AGAIN
@@ -4336,7 +4349,7 @@ static Term work_loop(Env e, DEV Term* sp, Term t, u32 seq) {
   WL_BANK
   u32 rn = 0;
   r0 = t;
-#if DEVICE || defined(_WIN32)
+#if DEVICE || defined(_WIN32) || defined(__ANDROID__)
   u32 fid   = FID_ENTER;
   WL_SPIN
   switch (fid) {
@@ -4419,7 +4432,7 @@ ${segs}
     return task_deliver(e.mem, cont, idx, rv, n);
   }}
 
-#if DEVICE || defined(_WIN32)
+#if DEVICE || defined(_WIN32) || defined(__ANDROID__)
   default: {
     err_post(e.mem, ERR_FIDS);
     return 0;
@@ -4703,8 +4716,8 @@ static Term* pool_stack(void) {
   }
   stack_t ss = { .ss_sp = p + len + 16384, .ss_size = alt };
   sigaltstack(&ss, NULL);
-  struct sigaction sa = { .sa_handler = err_trap,
-    .sa_flags = SA_ONSTACK | SA_NODEFER };
+  struct sigaction sa = { .sa_sigaction = err_trap,
+    .sa_flags = SA_ONSTACK | SA_NODEFER | SA_SIGINFO };
   sigaction(SIGSEGV, &sa, NULL);
   sigaction(SIGBUS, &sa, NULL);
   return (Term*)p;
@@ -5369,6 +5382,12 @@ struct IoWork {
   short    evts;
   IoWork*  next;
   IoWork*  prev;
+  // Waiter ring for channels. next/prev are the run queue and the poller.
+  // One IoWork on both lists is how a second range woke a socket activation
+  // whose made was a byte count (fault at made+0x68) and, when that load was
+  // skipped, spun the scheduler inside smb_close.
+  IoWork*  qnext;
+  IoWork*  qprev;
 };
 
 typedef Term (*Effect)(Env e, Term* f, IoWork* w);

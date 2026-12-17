@@ -214,7 +214,7 @@ static void process_call(IoWork* w) {
       }
     }
   }
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__ANDROID__)
   if (p->code == 0) {
     p->code = posix_spawn_file_actions_addclosefrom_np(&actions, 3);
   }

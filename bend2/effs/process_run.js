@@ -30,7 +30,7 @@ parentPort.on("message", async (data) => {
 
 function run({ argv, input, env, max, ms }) {
   return new Promise((yes, no) => {
-    const proc = spawn(argv[0], argv.slice(1), { env,
+    const proc = spawn(argv[0], argv.slice(1), { env, windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"] });
     // Node destroys proc.stdin at exit; a descendant may still read it.
     const stdin = proc.stdin;

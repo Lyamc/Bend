@@ -39,7 +39,7 @@ typedef struct {
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
@@ -379,6 +379,165 @@ static inline void window_x_title(Display* dpy, Window w, const char* text,
     (const unsigned char*)text, (int)n);
 }
 
+#elif defined(__ANDROID__)
+
+// Android window: there is no window to open from a plain binary. The app
+// that loads this code (a JNI library, not a standalone executable) owns a
+// Surface; it hands the ANativeWindow to bend_win_attach and forwards its
+// input to bend_win_touch / bend_win_key / bend_win_focus. The Bend side
+// draws at the image size it asked Window.open for, and the window scales
+// that into the surface, letterboxed.
+#include <android/native_window.h>
+#include <pthread.h>
+
+typedef struct {
+  ANativeWindow* win;
+  u32 width, height;   // the surface
+  u32 iw, ih;          // the image
+  u32* pix;
+  WinQueue q;
+  u64 period;
+  u32 grab;
+  int vx, vy, vw, vh;
+  f32 sx, sy;
+} BendWin;
+
+// what the app forwarded, kept until the next frame moves it into q
+enum { WIN_H_TOUCH, WIN_H_KEY, WIN_H_TEXT, WIN_H_FOCUS, WIN_H_CLOSE };
+
+typedef struct {
+  u32 kind;
+  u32 id;        // the pointer id
+  u32 action;    // 0 down, 1 move, 2 up, 3 cancel
+  u32 code;      // a key code
+  bool down;
+  f32 x, y, pressure;
+  char text[17];
+} WinHostEv;
+
+#define WIN_HOST_MAX 256
+
+static pthread_mutex_t window_lock = PTHREAD_MUTEX_INITIALIZER;
+static ANativeWindow* window_surface = NULL;
+static BendWin* window_live = NULL;
+static WinHostEv window_host[WIN_HOST_MAX];
+static u32 window_host_n = 0;
+
+// The surface the hosting app hands over. It keeps one reference: the app
+// must not release it after the call (window_close releases it).
+void bend_win_attach(ANativeWindow* w) {
+  pthread_mutex_lock(&window_lock);
+  if (window_surface != NULL) {
+    ANativeWindow_release(window_surface);
+  }
+  window_surface = w;
+  pthread_mutex_unlock(&window_lock);
+}
+
+// The app's surface is going away (its Activity is stopping).
+void bend_win_detach(void) {
+  pthread_mutex_lock(&window_lock);
+  if (window_surface != NULL) {
+    ANativeWindow_release(window_surface);
+    window_surface = NULL;
+  }
+  pthread_mutex_unlock(&window_lock);
+}
+
+static WinHostEv* window_host_slot(void) {
+  if (window_host_n >= WIN_HOST_MAX) {
+    return NULL;
+  }
+  WinHostEv* h = &window_host[window_host_n];
+  window_host_n += 1;
+  memset(h, 0, sizeof *h);
+  return h;
+}
+
+// A touch or pen point from the app, in surface pixels.
+void bend_win_touch(u32 id, u32 action, f32 x, f32 y, f32 pressure) {
+  pthread_mutex_lock(&window_lock);
+  WinHostEv* h = window_host_slot();
+  if (h != NULL) {
+    h->kind = WIN_H_TOUCH;
+    h->id = id;
+    h->action = action;
+    h->x = x;
+    h->y = y;
+    h->pressure = pressure;
+  }
+  pthread_mutex_unlock(&window_lock);
+}
+
+void bend_win_key(u32 code, bool down) {
+  pthread_mutex_lock(&window_lock);
+  WinHostEv* h = window_host_slot();
+  if (h != NULL) {
+    h->kind = WIN_H_KEY;
+    h->code = code;
+    h->down = down;
+  }
+  pthread_mutex_unlock(&window_lock);
+}
+
+// Committed UTF-8 text (a soft keyboard's result), at most 16 bytes.
+void bend_win_text(const char* s) {
+  pthread_mutex_lock(&window_lock);
+  WinHostEv* h = window_host_slot();
+  if (h != NULL) {
+    h->kind = WIN_H_TEXT;
+    strncpy(h->text, s, 16);
+    h->text[16] = 0;
+  }
+  pthread_mutex_unlock(&window_lock);
+}
+
+void bend_win_focus(bool on) {
+  pthread_mutex_lock(&window_lock);
+  WinHostEv* h = window_host_slot();
+  if (h != NULL) {
+    h->kind = WIN_H_FOCUS;
+    h->down = on;
+  }
+  pthread_mutex_unlock(&window_lock);
+}
+
+void bend_win_close(void) {
+  pthread_mutex_lock(&window_lock);
+  WinHostEv* h = window_host_slot();
+  if (h != NULL) {
+    h->kind = WIN_H_CLOSE;
+  }
+  pthread_mutex_unlock(&window_lock);
+}
+
+static u64 window_period(void) {
+  return 16666667;
+}
+
+// the image letterboxed into the surface
+static void window_view(BendWin* win) {
+  u32 cw = win->width ? win->width : win->iw;
+  u32 ch = win->height ? win->height : win->ih;
+  u32 vw = cw;
+  u32 vh = ch;
+  if ((u64)cw * win->ih <= (u64)ch * win->iw) {
+    vw = cw;
+    vh = win->iw ? (u32)((u64)win->ih * vw / win->iw) : 1;
+  } else {
+    vh = ch;
+    vw = win->ih ? (u32)((u64)win->iw * vh / win->ih) : 1;
+  }
+  if (vw == 0) vw = 1;
+  if (vh == 0) vh = 1;
+  win->vw = (int)vw;
+  win->vh = (int)vh;
+  win->vx = (int)(cw - vw) / 2;
+  win->vy = (int)(ch - vh) / 2;
+  win->sx = (f32)win->iw / (f32)vw;
+  win->sy = (f32)win->ih / (f32)vh;
+}
+
 #elif defined(_WIN32)
 
 // Win32 window: a fixed client area, or a letterboxed fullscreen popup.
@@ -479,7 +638,7 @@ static void window_view(BendWin* win) {
 
 #ifdef CID(Window.open)
 
-#if defined(__OBJC__) || defined(__linux__) || defined(_WIN32)
+#if defined(__OBJC__) || defined(__linux__) || defined(_WIN32) || defined(__ANDROID__)
 
 // Typed text, from *at on, as the next Text event: up to 16 bytes of
 // UTF-8 in its four words, cut between characters, so a long input
@@ -1140,7 +1299,7 @@ static u32 window_make(const char* title, u32 w, u32 h, intptr_t* out,
   return 0;
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 
 // The display's refresh period in ns: the rate RandR reports, through a
 // libXrandr loaded at run time (a build needs no libxrandr-dev), else
@@ -1292,6 +1451,42 @@ static u32 window_make(const char* title, u32 w, u32 h, intptr_t* out,
     );
   XMapRaised(dpy, win->win);
   XFlush(dpy);
+  *out = (intptr_t)win;
+  return 0;
+}
+
+#elif defined(__ANDROID__)
+
+static u32 window_make(const char* title, u32 w, u32 h, intptr_t* out,
+  const char** why) {
+  if (w < 1 || h < 1 || w > 16384 || h > 16384) {
+    return EINVAL;
+  }
+  pthread_mutex_lock(&window_lock);
+  ANativeWindow* s = window_surface;
+  if (s != NULL) {
+    ANativeWindow_acquire(s);
+  }
+  pthread_mutex_unlock(&window_lock);
+  if (s == NULL) {
+    *why = "Window.open: no Android surface (the hosting app must call bend_win_attach)";
+    return ENOTSUP;
+  }
+  ANativeWindow_setBuffersGeometry(s, 0, 0, WINDOW_FORMAT_RGBA_8888);
+  BendWin* win = io_mem(calloc(1, sizeof *win));
+  win->win = s;
+  win->iw = w;
+  win->ih = h;
+  win->width = (u32)ANativeWindow_getWidth(s);
+  win->height = (u32)ANativeWindow_getHeight(s);
+  if (win->width == 0) win->width = w;
+  if (win->height == 0) win->height = h;
+  win->pix = io_mem(calloc((size_t)w * h, 4));
+  win->period = window_period();
+  window_view(win);
+  pthread_mutex_lock(&window_lock);
+  window_live = win;
+  pthread_mutex_unlock(&window_lock);
   *out = (intptr_t)win;
   return 0;
 }
@@ -1722,7 +1917,7 @@ static void __attribute__((constructor)) window_open_use(void) {
 
 // A frame answers the events pumped since the last one; a constructor of
 // one word packs it in its term, as the compiler builds it.
-#if defined(__OBJC__) || defined(__linux__) || defined(_WIN32)
+#if defined(__OBJC__) || defined(__linux__) || defined(_WIN32) || defined(__ANDROID__)
 
 static Term window_node(Env e, const u32* ev) {
   if (ev[0] == CID(Text)) {
@@ -1913,7 +2108,7 @@ static Term window_frame(Env e, intptr_t at, Term image) {
   return window_list(e, &view->q);
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 
 // The Mac's key codes: a key's character in lower case (Escape, Return
 // and Tab are theirs), the function keys' private-use characters (the
@@ -2446,6 +2641,147 @@ static Term window_frame(Env e, intptr_t at, Term image) {
   return window_list(e, &win->q);
 }
 
+#elif defined(__ANDROID__)
+
+// one event the app forwarded, in the queue's terms
+static void window_host_do(BendWin* win, const WinHostEv* h) {
+  u32 ms = (u32)(io_tick() / 1000000ull);
+  switch (h->kind) {
+    case WIN_H_TOUCH: {
+      f32 x = ((f32)h->x - (f32)win->vx) * win->sx;
+      f32 y = ((f32)h->y - (f32)win->vy) * win->sy;
+      WinTool tool;
+      memset(&tool, 0, sizeof tool);
+      tool.tag = WIN_FINGER;
+      tool.v[0] = h->pressure;
+      tool.v[1] = tool.v[2] = 1;
+      bool live = h->action != 2 && h->action != 3;
+      u32 slot = h->id == 0 ? 0 : window_id(&win->q, 0x80000000ULL | h->id, live);
+      if (slot >= 16) {
+        return;
+      }
+      if (h->action == 1) {
+        window_point(&win->q, CID(Move), slot, tool, x, y, ms, 0, false);
+      } else if (h->action == 3) {
+        window_push(&win->q, CID(Lost), slot, 0, 0, 0);
+      } else {
+        window_point(&win->q, CID(Press), slot, tool, x, y, ms, 0, h->action == 0);
+      }
+      return;
+    }
+    case WIN_H_KEY:
+      window_push(&win->q, CID(Key), h->code, h->down ? 1 : 0, 0, 0);
+      return;
+    case WIN_H_TEXT: {
+      u64 n = strnlen(h->text, 16);
+      u64 at = 0;
+      u32 ev[WIN_EV];
+      while (window_chunk(h->text, n, &at, ev)) {
+        window_put(&win->q, ev);
+      }
+      return;
+    }
+    case WIN_H_FOCUS:
+      window_focus(&win->q, h->down);
+      return;
+    case WIN_H_CLOSE:
+      window_push(&win->q, CID(Close), 0, 0, 0, 0);
+      return;
+  }
+}
+
+static void window_pump(BendWin* win) {
+  int sw = ANativeWindow_getWidth(win->win);
+  int sh = ANativeWindow_getHeight(win->win);
+  if (sw > 0 && sh > 0 && ((u32)sw != win->width || (u32)sh != win->height)) {
+    win->width = (u32)sw;
+    win->height = (u32)sh;
+    window_view(win);
+  }
+  pthread_mutex_lock(&window_lock);
+  for (u32 i = 0; i < window_host_n; i += 1) {
+    window_host_do(win, &window_host[i]);
+  }
+  window_host_n = 0;
+  pthread_mutex_unlock(&window_lock);
+}
+
+// the s x s square of tm at (x, y) of the frame: a Qua by quarters, else the
+// color window_pix reads at its corner
+static void window_sq(u64* H, u32* pix, u32 w, u32 h, Term tm, u32 s, u32 x,
+  u32 y) {
+  if (x >= w || y >= h) {
+    return;
+  }
+  if (s > 1 && term_tag(tm) == TAG_CTR) {
+    u64 l = term_peek(H, tm);
+    s /= 2;
+    for (u32 j = 0; j < 4; j += 1) {
+      window_sq(H, pix, w, h, H[l + j], s, x + j % 2 * s, y + j / 2 * s);
+    }
+    return;
+  }
+  u32 c = window_pix(H, tm, 0, 0, 0);
+  for (u32 i = y; i < h && i < y + s; i += 1) {
+    for (u32 j = x; j < w && j < x + s; j += 1) {
+      pix[i * w + j] = c;
+    }
+  }
+}
+
+static void window_fill(Env e, u32* pix, u32 w, u32 h, Term image, u32 k) {
+  window_sq(e.mem, pix, w, h, image, 1u << k, 0, 0);
+}
+
+// a frame waits for the display's next tick
+static void window_pace(u64 period) {
+  static u64 due;
+  u64 now = io_tick();
+  if (due > now) {
+    struct timespec ts = { 0, (long)(due - now) };
+    nanosleep(&ts, NULL);
+  }
+  due = (due > now ? due : now) + period;
+}
+
+static void window_show(Env e, BendWin* win, Term image) {
+  u32 w = win->iw;
+  u32 h = win->ih;
+  u32 k = cls_fit(w > h ? w : h);
+  window_fill(e, win->pix, w, h, image, k);
+  window_pace(win->period);
+  ANativeWindow_Buffer buf;
+  if (ANativeWindow_lock(win->win, &buf, NULL) != 0) {
+    return;
+  }
+  u8* bits = (u8*)buf.bits;
+  for (u32 y = 0; y < (u32)buf.height; y += 1) {
+    u32* row = (u32*)(bits + (size_t)y * (size_t)buf.stride * 4);
+    for (u32 x = 0; x < (u32)buf.width; x += 1) {
+      u32 c = 0xFF000000u;
+      if ((int)x >= win->vx && (int)y >= win->vy
+        && (int)x < win->vx + win->vw && (int)y < win->vy + win->vh) {
+        u32 ix = (u32)((int)x - win->vx) * w / (u32)win->vw;
+        u32 iy = (u32)((int)y - win->vy) * h / (u32)win->vh;
+        c = win->pix[iy * w + ix];
+      }
+      // ARGB to RGBA_8888 memory: R G B A bytes
+      u32 a = (c >> 24) & 255u;
+      row[x] = ((a ? a : 255u) << 24) | (c & 0xFF00u) | ((c & 0xFFu) << 16)
+        | ((c >> 16) & 0xFFu);
+    }
+  }
+  ANativeWindow_unlockAndPost(win->win);
+}
+
+static Term window_frame(Env e, intptr_t at, Term image) {
+  BendWin* win = (BendWin*)at;
+  io_sync();
+  window_pump(win);
+  window_show(e, win, image);
+  return window_list(e, &win->q);
+}
+
 #elif defined(_WIN32)
 
 static void window_pump(BendWin* win) {
@@ -2597,7 +2933,7 @@ static void window_set_title(intptr_t at, const char* text, u64 n) {
     encoding:NSUTF8StringEncoding];
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 
 static void window_set_title(intptr_t at, const char* text, u64 n) {
   BendWin* win = (BendWin*)at;
@@ -2654,7 +2990,7 @@ static u32 window_fullscreen(intptr_t at, bool on, const char** why) {
   return 0;
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 
 static u32 window_fullscreen(intptr_t at, bool on, const char** why) {
   BendWin* win = (BendWin*)at;
@@ -2678,6 +3014,13 @@ static u32 window_fullscreen(intptr_t at, bool on, const char** why) {
   win->full_wait = true;
   window_limits(win, true);
   window_full_request(win);
+  return 0;
+}
+
+#elif defined(__ANDROID__)
+
+// The surface is the app's; its size is the display's.
+static u32 window_fullscreen(intptr_t at, bool on, const char** why) {
   return 0;
 }
 
@@ -2722,6 +3065,13 @@ static u32 window_fullscreen(intptr_t at, bool on, const char** why) {
     win->full_now = false;
   }
   window_view(win);
+  return 0;
+}
+
+#elif defined(__ANDROID__)
+
+// The surface is the app's; its size is the display's.
+static u32 window_fullscreen(intptr_t at, bool on, const char** why) {
   return 0;
 }
 
@@ -2801,7 +3151,7 @@ static void window_grab(intptr_t at, bool on) {
   [win.contentView setValue:@(on) forKey:@"grab"];
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 
 // The pointer is confined to the window under a blank cursor and warped
 // to its centre, where each frame puts it back; only a focused window
@@ -2904,7 +3254,7 @@ static void window_close(intptr_t at) {
   [win close];
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
 
 static void window_close(intptr_t at) {
   BendWin* win = (BendWin*)at;
@@ -2921,6 +3271,23 @@ static void window_close(intptr_t at) {
   }
 #endif
   XCloseDisplay(win->dpy);
+  free(win->q.evs);
+  free(win);
+}
+
+#elif defined(__ANDROID__)
+
+static void window_close(intptr_t at) {
+  BendWin* win = (BendWin*)at;
+  pthread_mutex_lock(&window_lock);
+  if (window_live == win) {
+    window_live = NULL;
+  }
+  pthread_mutex_unlock(&window_lock);
+  if (win->win != NULL) {
+    ANativeWindow_release(win->win);
+  }
+  free(win->pix);
   free(win->q.evs);
   free(win);
 }

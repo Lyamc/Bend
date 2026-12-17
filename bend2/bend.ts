@@ -930,10 +930,22 @@ function path_rel(from: string, to: string): string {
     ? path.win32.relative(from, to) : path.posix.relative(from, to));
 }
 
-export const BEND_DIR = path_fwd(import.meta.url.startsWith("file:///$bunfs/")
-  ? path.join(path.dirname(fs.realpathSync(process.execPath)), "..", "bend2")
-  : url.fileURLToPath(new URL(".", import.meta.url)));
-export const BASE_BEND = path_fwd(fs.realpathSync(path.join(BEND_DIR, "base.bend")));
+// a real path, or the path itself when it names a file inside a compiled
+// bend: realpath cannot see through bun's embedded tree
+export function path_real(p: string): string {
+  try {
+    return path_fwd(fs.realpathSync(p));
+  } catch {
+    return path_fwd(p);
+  }
+}
+
+// base.bend in this file's directory means the source tree (or a compiled
+// bend that embedded it); else a compiled bend finds bend2/ beside bin/
+const HERE = path_fwd(url.fileURLToPath(new URL(".", import.meta.url)));
+export const BEND_DIR = fs.existsSync(path.join(HERE, "base.bend"))
+  ? HERE : path_fwd(path.join(path.dirname(fs.realpathSync(process.execPath)), "..", "bend2"));
+export const BASE_BEND = path_real(path.join(BEND_DIR, "base.bend"));
 const BEND_LIB = path_fwd(path.resolve(process.env.BEND_LIB ?? path.join(os.homedir(), ".bend", "lib")));
 export const BEND_HUB   = process.env.BEND_HUB ?? "https://hub.bend-lang.com";
 
@@ -986,7 +998,7 @@ async function book_file(book: Book, file: string, spn?: Span): Promise<string> 
   if (!fs.existsSync(file)) {
     throw Err(book, ctx_nil(), "no such file: " + file, undefined, spn);
   }
-  return path_fwd(fs.realpathSync(file));
+  return path_real(file);
 }
 
 export async function book_load(book: Book, file: string, ns: string, seen: Map<string, string | null>, spn?: Span, root?: string): Promise<number> {
@@ -1507,7 +1519,12 @@ export function expr_show(book: Book, x: Expr, bnd: Name[] = [], file?: File): s
   if (typeof x === "string") {
     return x;
   } else {
-    const t = term_lower(term_snf(book, x), bnd.length);
+    let t: LTerm;
+    try {
+      t = term_lower(term_snf(book, x, { n: 50000 }), bnd.length);
+    } catch {
+      t = term_lower(x, bnd.length);
+    }
     return term_show(t, -1, bnd, file);
   }
 }
@@ -3138,42 +3155,45 @@ export function term_wnf(book: Book, term: HTerm): HTerm {
 // SNF
 // ===
 
-export function term_snf(book: Book, term: HTerm): HTerm {
+export function term_snf(book: Book, term: HTerm, lim?: { n: number }): HTerm {
+  if (lim !== undefined && --lim.n < 0) {
+    throw 0;
+  }
   const tm = term_wnf(book, term);
   switch (tm.$) {
     case "Typ": {
-      return Typ(term_snf(book, tm.g), tm.s);
+      return Typ(term_snf(book, tm.g, lim), tm.s);
     }
     case "Min": {
-      return Min(term_snf(book, tm.a), term_snf(book, tm.b), tm.s);
+      return Min(term_snf(book, tm.a, lim), term_snf(book, tm.b, lim), tm.s);
     }
     case "All": {
-      return All(tm.q, tm.k, tm.i, term_snf(book, tm.A), (x: HTerm) => {
-        return term_snf(book, tm.B(x));
+      return All(tm.q, tm.k, tm.i, term_snf(book, tm.A, lim), (x: HTerm) => {
+        return term_snf(book, tm.B(x), lim);
       }, tm.s);
     }
     case "Lam": {
       return Lam(tm.k, tm.i, (x: HTerm) => {
-        return term_snf(book, tm.f(x));
+        return term_snf(book, tm.f(x), lim);
       }, tm.s);
     }
     case "App": {
-      return App(tm.f.$ === "Ref" ? tm.f : term_snf(book, tm.f), term_snf(book, tm.x), tm.s);
+      return App(tm.f.$ === "Ref" ? tm.f : term_snf(book, tm.f, lim), term_snf(book, tm.x, lim), tm.s);
     }
     case "ADT": {
-      return ADT(tm.k, tm.x.map((x) => term_snf(book, x)), tm.s, tm.r);
+      return ADT(tm.k, tm.x.map((x) => term_snf(book, x, lim)), tm.s, tm.r);
     }
     case "Ctr": {
-      return Ctr(tm.k, tm.x.map((x) => term_snf(book, x)), tm.s);
+      return Ctr(tm.k, tm.x.map((x) => term_snf(book, x, lim)), tm.s);
     }
     case "Mat": {
-      return Mat(tm.k, term_snf(book, tm.h), term_snf(book, tm.m), tm.s);
+      return Mat(tm.k, term_snf(book, tm.h, lim), term_snf(book, tm.m, lim), tm.s);
     }
     case "Eql": {
-      return Eql(term_snf(book, tm.a), term_snf(book, tm.b), term_snf(book, tm.T), tm.s);
+      return Eql(term_snf(book, tm.a, lim), term_snf(book, tm.b, lim), term_snf(book, tm.T, lim), tm.s);
     }
     case "Rwt": {
-      return Rwt(term_snf(book, tm.e), term_snf(book, tm.p), term_snf(book, tm.f), tm.s);
+      return Rwt(term_snf(book, tm.e, lim), term_snf(book, tm.p, lim), term_snf(book, tm.f, lim), tm.s);
     }
     default: {
       return tm;

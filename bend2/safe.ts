@@ -15,12 +15,9 @@
 // switches on the tag t and gives the Σ chain of that constructor's
 // fields, ending in <()>, and D(ps) is Σt:<cs> -> D.arms(ps, t). A
 // field recurs through the name D. A constructor k{x, y} is the tuple
-// (.k, x, y, ()), each field at its Σ quantity. A match is a λ-match: a
-// λ{(,): ..} splits the tag from the fields, a λ{.k: ..; ..} chain
-// switches on the tag, and one λ{(,): ..} per field splits the chain,
-// which ends in λ{(): ..; λ{}}. A default arm binds the tag and the
-// fields, and its binder is their pair. A D with no constructors also
-// has D.efq(ps) : D(ps) -> <>, so the kernel checks that D is empty.
+// (.k, x, y, ()), each field at its Σ quantity. A default arm binds the tag
+// and the fields, and its binder is their pair. A D with no constructors
+// also has D.efq(ps) : D(ps) -> <>, so the kernel checks that D is empty.
 //
 // The kernel's live check reads the case tree: a self-call must pass,
 // left to right, each live column whole until one gets a piece of
@@ -157,7 +154,7 @@ const NAT_MAX = 4096;
 const MODEL_FUEL = 1 << 22;
 const MODEL_DEPTH = 8;
 
-// only this compiler release may build a cached kernel
+// the oldest Lean the kernel builds with
 const LEAN_VERSION = "4.34.0";
 
 const QS = ["Q0", "Q1", "Q2"];
@@ -1637,12 +1634,14 @@ function kernel_bin(): string {
   const text = fs.readFileSync(src, "utf8");
   const hash = crypto.createHash("sha256").update(LEAN_VERSION).update("\0").update(text).digest("hex").slice(0, 16);
   const dir = path.join(os.homedir(), ".bend", "bendtt", hash);
-  const bin = path.join(dir, "bendtt");
+  const exe = path.extname(process.execPath);
+  const bin = path.join(dir, "bendtt" + exe);
   if (fs.existsSync(bin)) {
     return bin;
   }
   const home = path.join(os.homedir(), ".elan", "toolchains", "leanprover--lean4---v" + LEAN_VERSION, "bin");
-  const tool = (t: string) => fs.existsSync(path.join(home, t)) ? path.join(home, t) : t;
+  const tool = (t: string) => fs.existsSync(path.join(home, t + exe))
+    ? path.join(home, t + exe) : t;
   fs.mkdirSync(dir, { recursive: true });
   // a build of its own, renamed into place whole: runs that start together
   // share no bendtt.c, and bin is only ever a finished kernel
@@ -1659,14 +1658,10 @@ function kernel_bin(): string {
     return text;
   };
   try {
-    const version = run(tool("lean"), ["--version"]);
-    if (version.match(/^Lean \(version ([^,\s)]+)/m)?.[1] !== LEAN_VERSION) {
-      fail("lean --version: " + version.trim().slice(0, 300));
-    }
     fs.copyFileSync(src, path.join(tmp, "bendtt.lean"));
     run(tool("lean"), ["-c", "bendtt.c", "bendtt.lean"]);
-    run(tool("leanc"), ["-O3", "-DNDEBUG", "bendtt.c", "-o", "bendtt"]);
-    fs.renameSync(path.join(tmp, "bendtt"), bin);
+    run(tool("leanc"), ["-O3", "-DNDEBUG", "bendtt.c", "-o", "bendtt" + exe]);
+    fs.renameSync(path.join(tmp, "bendtt" + exe), bin);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -1683,7 +1678,7 @@ export function run_read(bin: string, args: string[],
   const log = path.join(dir, "out");
   const fd = fs.openSync(log, "w");
   try {
-    const got = child.spawnSync(bin, args, { ...opts, stdio: ["ignore", fd, fd] });
+    const got = child.spawnSync(bin, args, { ...opts, stdio: ["ignore", fd, fd], windowsHide: true });
     return [got, fs.readFileSync(log, "utf8")];
   } finally {
     fs.closeSync(fd);

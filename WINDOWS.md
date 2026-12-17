@@ -38,14 +38,16 @@ the `bend1-windows` branch.
 
 ```powershell
 .\install.ps1
-bend --version
+bend version
 bend demos/io_hello_world/main.bend
 bend demos/io_hello_world/main.bend -o hello
 .\hello.exe
 ```
 
 `install.ps1` writes `bend.cmd` next to `bun.exe` (`%USERPROFILE%\.bun\bin`)
-so `bend` is on `PATH` after that directory is.
+so `bend` is on `PATH` after that directory is. `.\install.ps1 -Native`
+builds `bend.exe` there instead: one executable with `base.bend`, the
+effect sources, `bendtt.lean` and the guide embedded.
 
 You can also run without installing:
 
@@ -250,15 +252,26 @@ The binary is ELF64 AArch64, PIE, and needs only bionic's `libc.so`,
 `-lm` and not `-lpthread`, and no `.exe` is added on Windows. API 21 is the
 floor; the phone also needs USB debugging for `adb push`.
 
-Pure code, `IO` (files, sockets, processes), threads and channels work. Two
-effect kits do not, and the build says so instead of failing in the NDK's
-headers:
+Pure code, `IO` (files, sockets, processes), threads and channels work. The
+graphics and audio kits have Android backends:
 
 - `!` GPU: there is no CUDA or Metal on a phone, so a `!` runs on its cores
   (the build prints that), as any non-Mac host without CUDA already does.
-- `Window` / `Audio`: `window.c` is Cocoa or X11 and `audio.c` ALSA or
-  winmm, so an Android backend (ANativeWindow + input, AAudio/Oboe) is still
-  to write. Programs that import either refuse to cross-build.
+- `Window` / `App`: `window.c` has an `ANativeWindow` backend. A plain binary
+  has no Surface, so the hosting app owns one and hands it over:
+  `bend_win_attach(ANativeWindow*)` (it keeps the reference), then
+  `bend_win_touch`, `bend_win_key`, `bend_win_text`, `bend_win_focus` forward
+  the app's input, and `bend_win_detach` releases the Surface when the
+  Activity stops. `Window.open` draws into that surface, scaled and
+  letterboxed to the image size it is given. A standalone binary that opens a
+  Window fails with "no Android surface" instead of crashing.
+- `Audio`: `audio.c`, `audio_devices.c` and `audio_open_input.c` use AAudio
+  (`-laaudio`): float stereo output, and microphone capture for
+  `Audio.open_input` / `Audio.read`. `Audio.devices` answers ENOTSUP, since
+  AAudio has no device enumeration.
+
+The link adds `-landroid` for the window and `-laaudio` for audio.
+
 
 Android 10+ refuses to `exec` a file in an app's data directory, so the
 binary runs from `/data/local/tmp` through `adb`, or from Termux; shipping it
