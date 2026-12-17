@@ -778,7 +778,25 @@ export function term_higher(tm: LTerm, env: Env = null): HTerm {
       return ADT(tm.k, tm.x.map((x) => term_higher(x, env)), tm.s, tm.r);
     }
     case "Ctr": {
-      return Ctr(tm.k, tm.x.map((x) => term_higher(x, env)), tm.s);
+      const xs = tm.x.map((x) => term_higher(x, env));
+      if (tm.k === "U32" || tm.k === "F32") {
+        const v = u32_from_term(Ctr(tm.k, xs, tm.s), tm.k);
+        if (v !== null) {
+          return Lit(tm.k, v, tm.s);
+        }
+      } else if (tm.k === "SCon" && xs.length === 2) {
+        const h = term_strip(xs[0]);
+        const r = term_strip(xs[1]);
+        const tail = r.$ === "Lit" && r.k === "String" ? String(r.v)
+          : r.$ === "Ctr" && r.k === "SNil" && r.x.length === 0 ? "" : null;
+        if (tail !== null && h.$ === "Ctr" && h.k === "Chr" && h.x.length === 1) {
+          const u = u32_from_term(h.x[0]);
+          if (u !== null && u <= 0x10ffff && (u < 0xd800 || u > 0xdfff)) {
+            return Lit("String", String.fromCodePoint(u) + tail, tm.s);
+          }
+        }
+      }
+      return Ctr(tm.k, xs, tm.s);
     }
     case "Mat": {
       return Mat(tm.k, term_higher(tm.h, env), term_higher(tm.m, env), tm.s);
@@ -2314,7 +2332,7 @@ export function parse_term_tup(p: Parse, beg: number): LTerm {
     const rest = parse_term_tup(p, beg);
     return Ctr(parse_own(p, "Tuple", "ctrs"), [b, rest], parse_span(p, beg));
   }
-  const out = body_flatten(b, [], () => p.frs++);
+  const out = body_flatten(b, [], () => p.frs++, p.book);
   if (parse_take(p, ":")) {
     parse_term_ns(p, out, term_unapply(parse_term(p))[0]);
   }
@@ -2515,7 +2533,7 @@ export function parse_more(p: Parse, col: number): boolean {
 export function parse_block(p: Parse): LTerm {
   parse_skip(p);
   const b = parse_body(p, parse_col(p.str, p.pos) - 1);
-  return body_flatten(b, [], () => p.frs++);
+  return body_flatten(b, [], () => p.frs++, p.book);
 }
 
 export function parse_terms(p: Parse): LTerm[] {
@@ -2634,7 +2652,7 @@ export function parse_def(p: Parse, u: Bool): void {
     }
   } else {
     const vars = tele.map((cell): PVar => ({ $: "PVar", k: cell[1], i: cell[2], q: Lone(), s: cell[4] }));
-    def.v = term_higher(term_lower(term_higher(body_flatten(parse_body(p), vars, () => p.frs++))));
+    def.v = term_higher(term_lower(term_higher(body_flatten(parse_body(p), vars, () => p.frs++, p.book))));
   }
   book.order.push(k);
 }
@@ -2761,6 +2779,13 @@ export function parse_book(book: Book, dir: string, src: string, ns: string, al:
 // lambda), or into its fields when a constructor row splits it.
 
 export function body_sub(b: Body, i: number, v: Patt): Body {
+  if (b.$ === "Var" && b.v === undefined) {
+    return b.i === i ? patt_term(v, b.s) : b;
+  }
+  if (b.$ === "Ref" || b.$ === "Lit" || b.$ === "Efq" || b.$ === "Rfl"
+    || b.$ === "Qnt" || b.$ === "Qua" || (b.$ === "Ctr" && b.x.length === 0)) {
+    return b;
+  }
   function scrut(e: LTerm): LTerm {
     if (e.$ === "Var") {
       return e.i !== i ? e : patt_term(v, e.s);
@@ -2785,9 +2810,9 @@ export function body_sub(b: Body, i: number, v: Patt): Body {
   }
 }
 
-export function match_flatten(m: Match, vars: PVar[], fr: () => number): LTerm {
+export function match_flatten(m: Match, vars: PVar[], fr: () => number, book: Book): LTerm {
   if (m.e.length === 0 && m.r.length > 0) {
-    return body_flatten(m.r[0].f, vars, fr);
+    return body_flatten(m.r[0].f, vars, fr, book);
   } else if (m.e.length === 0) {
     throw Err(book_nil(), ctx_nil(), "a case (this match has no row to return)", undefined, m.s);
   } else if (vars.length === 0) {
@@ -2832,7 +2857,7 @@ export function match_flatten(m: Match, vars: PVar[], fr: () => number): LTerm {
         }
         return { p: row.p.slice(1), f: body_sub(row.f, p0.i, w) };
       });
-      return match_flatten({ $: "Match", e: m.e.slice(1), r: rs, s: m.s }, vars.map((u) => u === v ? w : u), fr);
+      return match_flatten({ $: "Match", e: m.e.slice(1), r: rs, s: m.s }, vars.map((u) => u === v ? w : u), fr, book);
     } else if (v === x) {
       if (c === null) {
         return Efq(m.s);
@@ -2865,14 +2890,18 @@ export function match_flatten(m: Match, vars: PVar[], fr: () => number): LTerm {
         });
         const pe = xs.map((q) => patt_term(q)).concat(m.e.slice(1));
         const pv = xs.concat(vars.slice(1));
-        const pt = match_flatten({ $: "Match", e: pe, r: ps, s: m.s }, pv, fr);
+        const pt = match_flatten({ $: "Match", e: pe, r: ps, s: m.s }, pv, fr, book);
         const ds = m.r.filter((row) => row.p[0].$ !== "PCtr" || row.p[0].k !== c.k);
-        const dt = match_flatten({ $: "Match", e: m.e, r: ds, s: m.s }, vars, fr);
+        const fam = book_ctr(book, c.k)?.f;
+        const adt = fam === undefined ? undefined : book.tlds[fam];
+        const one = adt?.$ === "ADT" && adt.c.length === 1;
+        const dt = one ? Efq(m.s)
+          : match_flatten({ $: "Match", e: m.e, r: ds, s: m.s }, vars, fr, book);
         return Mat(c.k, pt, dt, c.s);
       }
     } else {
       const n = j < 0 ? vars.length : j;
-      const t = match_flatten(m, vars.slice(n), fr);
+      const t = match_flatten(m, vars.slice(n), fr, book);
       return vars.slice(0, n).reduceRight((out, u) => Lam(u.k, u.i, out, u.s, u.q), t);
     }
   }
@@ -2894,15 +2923,15 @@ export function patt_term(q: Patt, s?: Span): LTerm {
   }
 }
 
-export function body_flatten(b: Body, vars: PVar[], fr: () => number): LTerm {
+export function body_flatten(b: Body, vars: PVar[], fr: () => number, book: Book): LTerm {
   switch (b.$) {
     case "Local": {
       if (b.k.length === 1 && b.k[0].$ === "PCtr") {
         const r: Case = { p: [b.k[0]], f: b.f };
-        return match_flatten({ $: "Match", e: [b.v[0]], r: [r], s: b.v[0].s }, vars, fr);
+        return match_flatten({ $: "Match", e: [b.v[0]], r: [r], s: b.v[0].s }, vars, fr, book);
       }
       const ws = b.k as PVar[];
-      let g = body_flatten(b.f, ws, fr);
+      let g = body_flatten(b.f, ws, fr, book);
       for (const w of ws) {
         if (g.$ !== "Lam") {
           throw Err(book_nil(), ctx_nil(), "a parameter or field scrutinee (a match cannot scrutinize a local binder: give it its own def)", undefined, w.s);
@@ -2910,10 +2939,10 @@ export function body_flatten(b: Body, vars: PVar[], fr: () => number): LTerm {
         g = g.f;
       }
       const x = Let(ws.map((w) => w.k), ws.map((w) => w.i), b.v, g, ws[0].s, ws.map((w) => quant_dem(b.q, w.q)));
-      return body_flatten(x, vars, fr);
+      return body_flatten(x, vars, fr, book);
     }
     case "Match": {
-      return match_flatten(b, vars, fr);
+      return match_flatten(b, vars, fr, book);
     }
     default: {
       let f: LTerm = b;

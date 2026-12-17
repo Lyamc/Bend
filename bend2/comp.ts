@@ -367,20 +367,53 @@ function probe(k: Name): Of<"Var"> {
 function term_same(a: HTerm, b: HTerm, d = 1 << 29): boolean {
   const x = Bend.term_strip(a);
   const y = Bend.term_strip(b) as any;
-  const key = (t: HTerm) => JSON.stringify(Bend.term_lower(t, d), (k, v) =>
-    k === "s" ? undefined : v?.$ === "Ann" ? Bend.term_strip(v) : v);
-  if (x === y || x.$ !== y.$) {
-    return x === y;
+  if (x === y) {
+    return true;
   }
-  if (x.$ === "Lam") {
-    const v: HTerm = Bend.Var(x.k, d);
-    return x.k === y.k && x.q?.$ === y.q?.$ && term_same(x.f(v), y.f(v), d + 1);
+  if (x.$ !== y.$) {
+    return false;
   }
-  return x.$ === "App" ? term_same(x.f, y.f, d) && term_same(x.x, y.x, d)
-    : x.$ === "Ctr" ? x.k === y.k && x.x.length === y.x.length
-      && x.x.every((t, i) => term_same(t, y.x[i], d))
-    : x.$ === "Mat" ? x.k === y.k && term_same(x.h, y.h, d)
-      && term_same(x.m, y.m, d) : key(x) === key(y);
+  switch (x.$) {
+    case "Lam": {
+      const v: HTerm = Bend.Var(x.k, d);
+      return x.k === y.k && x.q?.$ === y.q?.$ && term_same(x.f(v), y.f(v), d + 1);
+    }
+    case "App": return term_same(x.f, y.f, d) && term_same(x.x, y.x, d);
+    case "Ctr": return x.k === y.k && x.x.length === y.x.length
+      && x.x.every((t, i) => term_same(t, y.x[i], d));
+    case "Mat": return x.k === y.k && term_same(x.h, y.h, d)
+      && term_same(x.m, y.m, d);
+    case "Var": return x.k === y.k && x.i === y.i
+      && (x.v === y.v || x.v !== undefined && y.v !== undefined && term_same(x.v, y.v, d));
+    case "Ref": return x.k === y.k && x.b === y.b;
+    case "Lit": return x.k === y.k && x.v === y.v;
+    case "Efq": case "Rfl": case "Qnt": return true;
+    case "Qua": return x.q.$ === y.q.$;
+    case "Min": return term_same(x.a, y.a, d) && term_same(x.b, y.b, d);
+    case "ADT": return x.k === y.k && x.x.length === y.x.length
+      && x.r.length === y.r.length && x.r.every((r, i) => r === y.r[i])
+      && x.x.every((t, i) => term_same(t, y.x[i], d));
+    case "Eql": return term_same(x.a, y.a, d) && term_same(x.b, y.b, d)
+      && term_same(x.T, y.T, d);
+    case "Rwt": return term_same(x.e, y.e, d) && term_same(x.p, y.p, d)
+      && term_same(x.f, y.f, d);
+    case "Typ": return term_same(x.g, y.g, d);
+    case "Hol": return x.k === y.k;
+    case "All": {
+      const v: HTerm = Bend.Var(x.k, d);
+      return x.k === y.k && x.q.$ === y.q.$ && term_same(x.A, y.A, d)
+        && term_same(x.B(v), y.B(v), d + 1);
+    }
+    case "Let": {
+      if (x.k.length !== y.k.length || x.v.length !== y.v.length) return false;
+      const xs = x.k.map((k, j) => Bend.Var(k, d + j) as HTerm);
+      const ys = y.k.map((k, j) => Bend.Var(k, d + j) as HTerm);
+      return x.k.every((k, j) => k === y.k[j])
+        && x.v.every((t, j) => term_same(t, y.v[j], d))
+        && term_same(x.f(xs), y.f(ys), d + x.k.length);
+    }
+    default: return false;
+  }
 }
 
 function probe_of(t: HTerm): Of<"Var"> {
@@ -507,8 +540,10 @@ function term_any(t: HTerm, p: (s: HTerm, tail: boolean) => boolean,
 
 function term_const(t: HTerm): boolean {
   const s = Bend.term_strip(t);
-  return s.$ === "Lit" ? lit_call(s) === null
-    : s.$ === "Ctr" && memo(FL.ground, s, () => s.x.every(term_const));
+  if (s.$ === "Lit") return lit_call(s) === null;
+  if (s.$ !== "Ctr") return false;
+  if (s.x.length === 0) return true;
+  return memo(FL.ground, s, () => s.x.every(term_const));
 }
 
 function term_uses(tm: HTerm): Bend.PMap<number> {
@@ -981,9 +1016,18 @@ function mat_rows(sc: Scope, x: HTerm, ty: HTerm | null, self: HTerm) {
   }
   const hit = new Map(rows.flatMap(([a, b, v]) => b === 32 ? [[v, a]] : []));
   const out = rows.filter(([, b]) => b < 32);
-  const rs = new Set(out.map(([a]) => emit_row(sc, a, ret)));
   const len = Math.max(-1, ...hit.keys()) + 1;
-  return { adt, ret, rows, cells: hit.size * 2 > len && rs.size === 1
+  const dense = hit.size * 2 > len && out.length > 0;
+  let same = dense;
+  if (same && WORDS[ty_adt(ret)?.k ?? ""]) {
+    let first: number | null | undefined;
+    for (const [a] of out) {
+      const v = emit_row(sc, a, ret);
+      if (first === undefined) first = v;
+      else if (v !== first) { same = false; break; }
+    }
+  }
+  return { adt, ret, rows, cells: same
     ? [...Array(len + 1)].map((_, i) => hit.get(i) ?? out[0][0]) : null };
 }
 
