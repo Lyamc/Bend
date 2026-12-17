@@ -237,7 +237,7 @@ static void window_warp(BendWin* win, int x, int y, bool reset) {
   XWarpPointer(win->dpy, None, win->win, 0, 0, 0, 0, x, y);
 }
 
-static void window_limits(BendWin* win, bool on) {
+static void window_hints(BendWin* win, bool on) {
   u32 w = win->img->width, h = win->img->height;
   XSizeHints hints = { .flags = PMinSize | PMaxSize, .min_width = w,
     .min_height = h, .max_width = w, .max_height = h };
@@ -792,17 +792,41 @@ static inline void window_focus(WinQueue* q, bool on) {
 
 #ifdef __OBJC__
 
+// The modifiers: Command, Shift, Control and Option, each with its left
+// key's code and its right's, and the bit a keyboard's flags hold for each
+// key (the device's) beside the modifier's own.
+static const u64 WIN_MODS[4] = { NSEventModifierFlagCommand,
+  NSEventModifierFlagShift, NSEventModifierFlagControl,
+  NSEventModifierFlagOption };
+static const u16 WIN_MOD_KEYS[8] = { 55, 54, 56, 60, 59, 62, 58, 61 };
+static const u64 WIN_MOD_BITS[8] = { 0x8, 0x10, 0x2, 0x4, 0x1, 0x2000, 0x20,
+  0x40 };
+
+// NSApp drops the up of a key let go while Command is held, so it goes to
+// its window directly.
+static inline void window_send(NSEvent* ev) {
+  if (ev.type == NSEventTypeKeyUp && ev.window != nil
+    && (ev.modifierFlags & NSEventModifierFlagCommand)) {
+    [ev.window sendEvent:ev];
+  } else {
+    [NSApp sendEvent:ev];
+  }
+}
+
 // The view takes typed text as the Mac's text input client: keys go
 // through the input method, and its commits come to insertText as Text.
 // It draws no composition: marked holds it only so the method can work.
 @interface BendView : NSView <NSWindowDelegate, NSTextInputClient> {
   @public
   WinQueue       q;
-  u64            flags;
   BOOL           grab;
   BOOL           eraser;
   CGSize         draw_size;
   CGSize         points;
+  u32            per_point;
+  NSSize         least;
+  NSSize         most;
+  BOOL           loose;
 #ifdef CID(Window.fullscreen)
   NSUInteger     full_style;
   NSUInteger     full_behavior;
@@ -836,6 +860,63 @@ static inline void window_focus(WinQueue* q, bool on) {
   ((CAMetalLayer*)self.layer).drawableSize = draw_size;
 }
 
+#ifdef CID(Window.limits)
+// The view's points become the image's, and the image the next frame should
+// have is them times the scale Window.scale answered. The layer takes that
+// size as the next frame shows: one on its way keeps the drawable it drew for.
+- (void)measure {
+  NSSize b = self.bounds.size;
+  points = CGSizeMake(fmax(1, round(b.width)), fmax(1, round(b.height)));
+  draw_size = CGSizeMake(points.width * per_point, points.height * per_point);
+}
+
+// The window takes its limits: the edges, and a green button that zooms
+// (AppKit would have it enter fullscreen, which is Window.fullscreen's to
+// do), when they let it change, and a size inside them, from its top left
+// corner. Fullscreen holds none, since AppKit would keep its content inside
+// the largest: it takes them as it leaves.
+- (void)fit {
+  NSWindow*  win  = self.window;
+  NSUInteger bit  = NSWindowStyleMaskResizable;
+  NSUInteger none = NSWindowCollectionBehaviorFullScreenNone;
+#ifdef CID(Window.fullscreen)
+  full_style    = loose ? full_style | bit : full_style & ~bit;
+  full_behavior = loose ? full_behavior | none : full_behavior & ~none;
+  if (full_busy || (win.styleMask & NSWindowStyleMaskFullScreen)) {
+    return;
+  }
+#endif
+  win.styleMask = loose ? win.styleMask | bit : win.styleMask & ~bit;
+  win.collectionBehavior = loose ? win.collectionBehavior | none
+    : win.collectionBehavior & ~none;
+  win.contentMinSize = least;
+  win.contentMaxSize = most;
+  NSSize now  = self.bounds.size;
+  NSSize want = NSMakeSize(fmin(fmax(now.width, least.width), most.width),
+    fmin(fmax(now.height, least.height), most.height));
+  if (!NSEqualSizes(now, want)) {
+    NSRect old = win.frame;
+    [win setContentSize:want];
+    [win setFrameTopLeftPoint:NSMakePoint(NSMinX(old), NSMaxY(old))];
+  }
+  [self measure];
+}
+
+// A window the user resized. Fullscreen keeps its image's size, letterboxed,
+// so its sizes are not taken: fit takes the window's as it leaves.
+- (void)windowDidResize:(NSNotification*)note {
+  if (self.window.styleMask & NSWindowStyleMaskFullScreen) {
+    return;
+  }
+#ifdef CID(Window.fullscreen)
+  if (full_busy) {
+    return;
+  }
+#endif
+  [self measure];
+}
+#endif
+
 - (BOOL)acceptsFirstResponder {
   return YES;
 }
@@ -852,17 +933,52 @@ static inline void window_focus(WinQueue* q, bool on) {
   free(q.evs);
 }
 
-- (void)key:(NSEvent*)ev down:(BOOL)down {
+- (u32)code:(NSEvent*)ev {
   NSString* s = [ev.charactersIgnoringModifiers lowercaseString];
-  u32 code = s.length > 0 ? [s characterAtIndex:0] : 65536 + ev.keyCode;
-  window_push(&q, CID(Key), code, down, 0, 0);
+  return s.length > 0 ? [s characterAtIndex:0] : 65536 + ev.keyCode;
 }
 
+- (void)key:(NSEvent*)ev down:(BOOL)down {
+  window_push(&q, CID(Key), [self code:ev], down, 0, 0);
+}
+
+// Whether the program has been told that the key is down.
+- (BOOL)held:(u32)key {
+  for (u32 i = 0; i < q.nk; i += 1) {
+    if (q.keys[i] == key) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
+// A key with Command comes with the modifiers its flags hold: one that no
+// flagsChanged announced (another program sent the key, or the modifier
+// went down before the window had the keys) goes down before the key and
+// up after it, as its right key when the flags hold only that one's bit.
+// A repeat of a key the program has down comes alone, as a held key's
+// repeats do.
 - (void)keyDown:(NSEvent*)ev {
-  [self key:ev down:YES];
-  if (ev.modifierFlags & NSEventModifierFlagCommand) {
+  u64 now = ev.modifierFlags;
+  if (now & NSEventModifierFlagCommand) {
+    u32  told[4], n = 0;
+    bool again = ev.isARepeat && [self held:[self code:ev]];
+    for (u32 i = 0; i < 8 && !again; i += 2) {
+      if ((now & WIN_MODS[i / 2]) && ![self held:65536 + WIN_MOD_KEYS[i]]
+        && ![self held:65536 + WIN_MOD_KEYS[i + 1]]) {
+        bool right = (now & (WIN_MOD_BITS[i] | WIN_MOD_BITS[i + 1]))
+          == WIN_MOD_BITS[i + 1];
+        told[n++] = 65536 + WIN_MOD_KEYS[i + right];
+        window_push(&q, CID(Key), told[n - 1], true, 0, 0);
+      }
+    }
+    [self key:ev down:YES];
+    while (n > 0) {
+      window_push(&q, CID(Key), told[--n], false, 0, 0);
+    }
     return;
   }
+  [self key:ev down:YES];
   BOOL fresh = marked.length == 0;
   held  = [NSMutableArray new];
   other = NO;
@@ -954,10 +1070,27 @@ static inline void window_focus(WinQueue* q, bool on) {
   [self key:ev down:NO];
 }
 
+// A modifier is down when the event's flags hold its key's own bit: the
+// device's, which tells the left key from the right, when the event has
+// one for the modifier (a keyboard's does). An event another program made
+// may have only the modifier's bit, which either key holds: then a key
+// the program has down is going up (and with both keys held before the
+// window had the keys, the first let go reads as pressed: such an event
+// cannot say which). No flags are kept from one event to the next: a
+// modifier pressed or let go while another window had the keys would leave
+// them stale, and its next press would read as a release.
 - (void)flagsChanged:(NSEvent*)ev {
-  u64 now = ev.modifierFlags;
-  window_push(&q, CID(Key), 65536 + ev.keyCode, (now & ~flags) != 0, 0, 0);
-  flags = now;
+  u64  now  = ev.modifierFlags;
+  bool down = (now & (ev.keyCode == 57 ? NSEventModifierFlagCapsLock
+    : NSEventModifierFlagFunction)) != 0;
+  for (u32 i = 0; i < 8; i += 1) {
+    if (WIN_MOD_KEYS[i] == ev.keyCode) {
+      down = now & (WIN_MOD_BITS[i] | WIN_MOD_BITS[i ^ 1])
+        ? (now & WIN_MOD_BITS[i]) != 0
+        : (now & WIN_MODS[i / 2]) && ![self held:65536 + ev.keyCode];
+    }
+  }
+  window_push(&q, CID(Key), 65536 + ev.keyCode, down, 0, 0);
 }
 
 - (NSPoint)at:(NSEvent*)ev {
@@ -1122,7 +1255,11 @@ static inline void window_focus(WinQueue* q, bool on) {
       full_style = win.styleMask;
       full_behavior = win.collectionBehavior;
       win.styleMask |= NSWindowStyleMaskResizable;
-      win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+      win.collectionBehavior = (full_behavior
+        & ~NSWindowCollectionBehaviorFullScreenNone)
+        | NSWindowCollectionBehaviorFullScreenPrimary;
+      win.contentMinSize = NSZeroSize;
+      win.contentMaxSize = NSMakeSize(FLT_MAX, FLT_MAX);
     }
     full_busy = YES;
     full_started = NO;
@@ -1138,6 +1275,9 @@ static inline void window_focus(WinQueue* q, bool on) {
     self.window.styleMask = full_style;
     self.window.collectionBehavior = full_behavior;
     self.layer.contentsGravity = kCAGravityResize;
+#ifdef CID(Window.limits)
+    [self fit];
+#endif
   }
 }
 
@@ -1264,9 +1404,10 @@ static u32 window_make(const char* title, u32 w, u32 h, intptr_t* out,
     win.title = [NSString stringWithUTF8String:title];
     [win setContentSize:NSMakeSize(w, h)];
     BendView* view = [[BendView alloc] initWithFrame:win.contentLayoutRect];
-    view->flags = NSEvent.modifierFlags;
     view->draw_size = CGSizeMake(w, h);
     view->points = CGSizeMake(w, h);
+    view->per_point = 1;
+    view->most = NSMakeSize(FLT_MAX, FLT_MAX);
 #ifdef CID(Window.fullscreen)
     view->full_style = win.styleMask;
     view->full_behavior = win.collectionBehavior;
@@ -1435,7 +1576,7 @@ static u32 window_make(const char* title, u32 w, u32 h, intptr_t* out,
   win->img = XCreateImage(dpy, DefaultVisual(dpy, scr), DefaultDepth(dpy, scr),
     ZPixmap, 0, io_mem(calloc(w * h, 4)), w, h, 32, w * 4);
   win->img->byte_order = LSBFirst;
-  window_limits(win, false);
+  window_hints(win, false);
 #ifdef CID(Window.fullscreen)
   window_viewport(win);
 #endif
@@ -2021,7 +2162,7 @@ static void window_wait(bool* done) {
       NSEvent* ev = [NSApp nextEventMatchingMask:NSEventMaskAny
         untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES];
       if (ev != nil) {
-        [NSApp sendEvent:ev];
+        window_send(ev);
       } else if (*done) {
         return;
       } else {
@@ -2448,7 +2589,7 @@ static void window_pump(BendWin* win) {
         if (full) {
           window_surface(win);
         }
-        window_limits(win, full || win->full_want);
+        window_hints(win, full || win->full_want);
         window_viewport(win);
       }
     } else if (ev.type == MapNotify || ev.type == UnmapNotify) {
@@ -2527,7 +2668,7 @@ static void window_pump(BendWin* win) {
       win->full);
     win->full_wait = win->full_sent = false;
     win->full_want = win->full_now;
-    window_limits(win, win->full_now);
+    window_hints(win, win->full_now);
     window_viewport(win);
   }
 #endif
@@ -2976,6 +3117,50 @@ static void __attribute__((constructor)) window_set_title_use(void) {
 
 #endif
 
+#ifdef CID(Window.copy)
+
+#ifdef __OBJC__
+
+// The general pasteboard is cleared and given the text as its string.
+static u32 window_copy(const char* text, u64 n, const char** why) {
+  @autoreleasepool {
+    NSString* s = [[NSString alloc] initWithBytes:text length:n
+      encoding:NSUTF8StringEncoding];
+    NSPasteboard* board = NSPasteboard.generalPasteboard;
+    [board clearContents];
+    if (s == nil || ![board setString:s forType:NSPasteboardTypeString]) {
+      *why = "Window.copy: the clipboard did not take the text";
+      return EIO;
+    }
+    return 0;
+  }
+}
+
+#else
+
+static u32 window_copy(const char* text, u64 n, const char** why) {
+  *why = "Window.copy: only the Mac's window writes the clipboard";
+  return ENOTSUP;
+}
+
+#endif
+
+Term window_copy_run(Env e, Term* f, IoWork* w) {
+  u64   n    = 0;
+  char* text = io_cstr(e, f[1], &n);
+  const char* why = NULL;
+  u32 q = window_copy(text, n, &why);
+  free(text);
+  return io_tup(e, f[0], q ? io_fail(e, q, why)
+    : io_done(e, term_pak(CID(Unit), 0)));
+}
+
+static void __attribute__((constructor)) window_copy_use(void) {
+  io_eff(CID(Window.copy), window_copy_run);
+}
+
+#endif
+
 #ifdef CID(Window.fullscreen)
 
 #ifdef __OBJC__
@@ -3008,11 +3193,11 @@ static u32 window_fullscreen(intptr_t at, bool on, const char** why) {
   win->full_want = on;
   if (!win->full_sent && win->full_now == on) {
     win->full_wait = false;
-    window_limits(win, on);
+    window_hints(win, on);
     return 0;
   }
   win->full_wait = true;
-  window_limits(win, true);
+  window_hints(win, true);
   window_full_request(win);
   return 0;
 }
@@ -3114,6 +3299,7 @@ static u32 window_scale(intptr_t at, bool on) {
   if (pt.width * s > 16384 || pt.height * s > 16384) {
     s = 1;
   }
+  view->per_point = s;
   view->draw_size = CGSizeMake(pt.width * s, pt.height * s);
   CAMetalLayer* layer = (CAMetalLayer*)view.layer;
   if (!CGSizeEqualToSize(layer.drawableSize, view->draw_size)) {
@@ -3138,6 +3324,60 @@ Term window_scale_run(Env e, Term* f, IoWork* w) {
 
 static void __attribute__((constructor)) window_scale_use(void) {
   io_eff(CID(Window.scale), window_scale_run);
+}
+
+#endif
+
+#ifdef CID(Window.paste)
+
+#ifdef __OBJC__
+
+// The general pasteboard's text as UTF-8: at most max bytes, less the bytes
+// of a character the cut would split. Only the first max UTF-16 units are
+// converted (they are never more bytes than units), less half a pair.
+static Term window_paste(Env e, u64 max) {
+  @autoreleasepool {
+    NSString* text = [NSPasteboard.generalPasteboard
+      stringForType:NSPasteboardTypeString];
+    if (text == nil) {
+      return io_fail(e, ENOENT, "Window.paste: the clipboard holds no text");
+    }
+    if (text.length > max) {
+      u64 units = max;
+      if (units > 0
+        && CFStringIsSurrogateHighCharacter([text characterAtIndex:units - 1])) {
+        units -= 1;
+      }
+      text = [text substringToIndex:units];
+    }
+    NSData* data = [text dataUsingEncoding:NSUTF8StringEncoding
+      allowLossyConversion:YES];
+    const uint8_t* p = data.bytes;
+    u64            n = data.length;
+    if (n > max) {
+      n = max;
+      while (n > 0 && (p[n] & 0xC0) == 0x80) {
+        n -= 1;
+      }
+    }
+    return io_done(e, io_str(e, (const char*)p, n));
+  }
+}
+
+#else
+
+static Term window_paste(Env e, u64 max) {
+  return io_fail(e, ENOTSUP, "Window.paste: only the Mac's window reads the clipboard");
+}
+
+#endif
+
+Term window_paste_run(Env e, Term* f, IoWork* w) {
+  return io_tup(e, f[0], window_paste(e, (u32)f[1]));
+}
+
+static void __attribute__((constructor)) window_paste_use(void) {
+  io_eff(CID(Window.paste), window_paste_run);
 }
 
 #endif
@@ -3224,6 +3464,164 @@ static void __attribute__((constructor)) window_grab_use(void) {
 
 #endif
 
+#ifdef CID(Window.limits)
+
+#ifdef __OBJC__
+
+// Sizes in points. A maximum is held so that the image, at the display's
+// scale, stays within Metal's 16384 a side. Equal limits keep the window
+// fixed, as Window.open makes it.
+static void window_limits(intptr_t at, u32 lw, u32 lh, u32 hw, u32 hh) {
+  NSWindow* win  = (__bridge NSWindow*)(void*)at;
+  BendView* view = (BendView*)win.contentView;
+  CGFloat   top  = 16384 / fmax(1, round(win.backingScaleFactor));
+  CGFloat   aw   = fmax(1, fmin(lw, top)), ah = fmax(1, fmin(lh, top));
+  CGFloat   bw   = fmax(aw, fmin(hw, top)), bh = fmax(ah, fmin(hh, top));
+  view->least = NSMakeSize(aw, ah);
+  view->most  = NSMakeSize(bw, bh);
+  view->loose = aw != bw || ah != bh;
+  [view fit];
+}
+
+#else
+
+// X11's window keeps the size it opened with.
+static void window_limits(intptr_t at, u32 lw, u32 lh, u32 hw, u32 hh) {
+}
+
+#endif
+
+Term window_limits_run(Env e, Term* f, IoWork* w) {
+  window_limits((intptr_t)io_hand_v(f[0]), (u32)f[1], (u32)f[2], (u32)f[3], (u32)f[4]);
+  return f[0];
+}
+
+static void __attribute__((constructor)) window_limits_use(void) {
+  io_eff(CID(Window.limits), window_limits_run);
+}
+
+#endif
+
+#ifdef CID(Window.size)
+
+// The image's size, in its pixels.
+#ifdef __OBJC__
+
+static void window_size(intptr_t at, u32* w, u32* h) {
+  BendView* view = (BendView*)((__bridge NSWindow*)(void*)at).contentView;
+  *w = (u32)view->draw_size.width;
+  *h = (u32)view->draw_size.height;
+}
+
+#elif defined(__linux__)
+
+static void window_size(intptr_t at, u32* w, u32* h) {
+  BendWin* win = (BendWin*)at;
+  *w = win->img->width;
+  *h = win->img->height;
+}
+
+#else
+
+static void window_size(intptr_t at, u32* w, u32* h) {
+  *w = 0;
+  *h = 0;
+}
+
+#endif
+
+Term window_size_run(Env e, Term* f, IoWork* w) {
+  u32 iw, ih;
+  window_size((intptr_t)io_hand_v(f[0]), &iw, &ih);
+  return io_tup(e, f[0], io_tup(e, (Term)iw, (Term)ih));
+}
+
+static void __attribute__((constructor)) window_size_use(void) {
+  io_eff(CID(Window.size), window_size_run);
+}
+
+#endif
+
+#ifdef CID(Window.zoom)
+
+#ifdef __OBJC__
+
+// The title bar's double click, as the system's settings say: Maximize
+// (the default) and Fill zoom, the second time back to the size before;
+// Minimize minimizes; None does nothing. Fill has no public call of its
+// own, so it zooms as Maximize does. A fixed window has no zoom, and one
+// in fullscreen, or on its way in or out, is left as it is.
+static void window_zoom(intptr_t at) {
+  NSWindow*       win  = (__bridge NSWindow*)(void*)at;
+  BendView*       view = (BendView*)win.contentView;
+  NSUserDefaults* def  = NSUserDefaults.standardUserDefaults;
+  NSString*       act  = [def stringForKey:@"AppleActionOnDoubleClick"];
+  if (act == nil) {
+    act = [def boolForKey:@"AppleMiniaturizeOnDoubleClick"] ? @"Minimize" : @"Maximize";
+  }
+  if (win.styleMask & NSWindowStyleMaskFullScreen) {
+    return;
+  }
+#ifdef CID(Window.fullscreen)
+  if (view->full_busy) {
+    return;
+  }
+#endif
+  if ([act isEqualToString:@"Minimize"]) {
+    [win miniaturize:nil];
+  } else if (([act isEqualToString:@"Maximize"] || [act isEqualToString:@"Fill"])
+    && view->loose) {
+    [win zoom:nil];
+  }
+}
+
+#else
+
+// X11 leaves the title bar to the window manager.
+static void window_zoom(intptr_t at) {
+}
+
+#endif
+
+Term window_zoom_run(Env e, Term* f, IoWork* w) {
+  window_zoom((intptr_t)io_hand_v(f[0]));
+  return f[0];
+}
+
+static void __attribute__((constructor)) window_zoom_use(void) {
+  io_eff(CID(Window.zoom), window_zoom_run);
+}
+
+#endif
+
+#ifdef CID(Window.click_time)
+
+#ifdef __OBJC__
+
+// The system's double click: the most ms from a press to the next.
+static u32 window_click_time(void) {
+  return (u32)lround(NSEvent.doubleClickInterval * 1000);
+}
+
+#else
+
+// GTK's default; X11 itself sets none.
+static u32 window_click_time(void) {
+  return 400;
+}
+
+#endif
+
+Term window_click_time_run(Env e, Term* f, IoWork* w) {
+  return io_tup(e, f[0], (Term)window_click_time());
+}
+
+static void __attribute__((constructor)) window_click_time_use(void) {
+  io_eff(CID(Window.click_time), window_click_time_run);
+}
+
+#endif
+
 #ifdef CID(Window.close)
 
 #ifdef __OBJC__
@@ -3242,7 +3640,7 @@ static void window_close(intptr_t at) {
       NSEvent* ev = [NSApp nextEventMatchingMask:NSEventMaskAny
         untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES];
       if (ev != nil) {
-        [NSApp sendEvent:ev];
+        window_send(ev);
       } else {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
       }

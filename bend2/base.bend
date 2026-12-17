@@ -149,6 +149,9 @@ law Window:
 law Audio:
   Type
 
+law Mic:
+  Type
+
 # A channel is Data: the computations it links each hold a copy.
 law Chan:
   for -A: Type
@@ -214,6 +217,16 @@ def IO.print_err(text: String) -> IO(Unit):
 def IO.get_env(name: String) -> IO(Result<&1, &1, U32 & String, String>):
   import "./effs/get_env.c"
   import "./effs/get_env.js"
+
+# The computer's time zone by its name in the tz database ("America/Sao_Paulo"):
+# TZ when it is set (a name, or the path of a zone's file), the system's own
+# otherwise, spelled as the system's zone folder spells it. Fail (ENOENT)
+# when there is no name to give: TZ is empty, holds a rule ("<-03>3", "UTC0")
+# or a zone the system does not hold, or the system does not say. In a
+# browser, the name is the one Intl gives.
+def IO.zone() -> IO(Result<&1, &1, U32 & String, String>):
+  import "./effs/zone.c"
+  import "./effs/zone.js"
 
 # The command line, less the runtime's own options: the program as invoked
 # (the binary, the JS file or the .bend file), then its arguments.
@@ -571,6 +584,13 @@ def Window.set_title(window: Window, title: String) -> IO(Window):
   import "./effs/window.c"
   import "./effs/window_set_title.js"
 
+# The text becomes the clipboard's one content. Fail with ENOTSUP on X11
+# and in the JS lane, which do not write it.
+def Window.copy(window: Window, text: String) ->
+  IO(Window & Result<&1, &1, U32 & String, Unit>):
+  import "./effs/window.c"
+  import "./effs/window_copy.js"
+
 # While grabbed, the cursor is hidden and held, and the mouse's motion
 # comes as Look deltas instead of Move; losing focus releases it.
 def Window.grab(window: Window, on: Bool) -> IO(Window):
@@ -597,6 +617,50 @@ def Window.fullscreen(window: Window, on: Bool) ->
 def Window.scale(window: Window, on: Bool) -> IO(Window & U32):
   import "./effs/window.c"
   import "./effs/window_scale.js"
+
+# The sizes, in points, the user may give the window by its edges and its
+# zoom button: from min_w x min_h to max_w x max_h. Equal ones keep it
+# fixed, as Window.open makes it. A window outside the new limits is
+# brought inside them, from its top left corner; one in fullscreen, which
+# takes the screen whatever they say, as it leaves. Window.size gives the
+# image the next frame should have. X11 and the JS lane keep the window
+# as it is.
+def Window.limits(window: Window, min_w: U32, min_h: U32, max_w: U32, max_h: U32) ->
+  IO(Window):
+  import "./effs/window.c"
+  import "./effs/window_limits.js"
+
+# The size, in its pixels, of the image the window shows: its points times
+# Window.scale's answer. A program that lets the window change asks every
+# frame and draws the next image at this size; until it does, the last
+# image is stretched to the window. Fullscreen keeps the size it had.
+def Window.size(window: Window) -> IO(Window & U32 & U32):
+  import "./effs/window.c"
+  import "./effs/window_size.js"
+
+# What a double click on the title bar does, for a program that draws its
+# own bar: as the system's settings say, the window zooms (and the next
+# time goes back), minimizes, or stays. Zoom needs a window Window.limits
+# lets change. X11 and the JS lane do nothing.
+def Window.zoom(window: Window) -> IO(Window):
+  import "./effs/window.c"
+  import "./effs/window_zoom.js"
+
+# The system's double click: the most ms from one press to the next for
+# the two to count as one. X11, which sets none, answers 400, GTK's
+# default, and the JS lane 500.
+def Window.click_time(window: Window) -> IO(Window & U32):
+  import "./effs/window.c"
+  import "./effs/window_click_time.js"
+
+# The clipboard's text, at most max bytes of it, cut at a whole character
+# (the empty text when that is what it holds). Fail with ENOENT when it
+# holds no text (nothing, or only a picture), and with ENOTSUP on X11 and
+# in the JS lane, which do not read it.
+def Window.paste(window: Window, max: U32) ->
+  IO(Window & Result<&1, &1, U32 & String, String>):
+  import "./effs/window.c"
+  import "./effs/window_paste.js"
 
 def Window.close(window: Window) -> IO(Unit):
   import "./effs/window.c"
@@ -632,6 +696,26 @@ def Audio.read(audio: Audio, max: U32) ->
   IO(Audio & Result<&1, &1, U32 & String, List<&2, F32>>):
   import "./effs/audio_read.c"
   import "./effs/audio_read.js"
+
+# The default microphone, heard at rate samples a second on one channel (the
+# system converts from the device's own). A rate outside 8000 to 192000
+# fails with EINVAL, no input device with ENODEV, and on macOS a microphone
+# the user has refused this program with EACCES; the first open asks, and
+# waits for the answer. The JS lane opens a microphone that hears nothing.
+def Mic.open(rate: U32) -> IO(Result<&1, &1, U32 & String, Mic>):
+  import "./effs/mic.c"
+  import "./effs/mic_open.js"
+
+# The samples heard since the last read, oldest first, each from -1.0 to
+# 1.0. The microphone keeps 65536 of them; past that, what it hears is
+# dropped until a read makes room.
+def Mic.read(mic: Mic) -> IO(Mic & List<&2, F32>):
+  import "./effs/mic.c"
+  import "./effs/mic_read.js"
+
+def Mic.close(mic: Mic) -> IO(Unit):
+  import "./effs/mic.c"
+  import "./effs/mic_close.js"
 
 # Equal
 # -----
