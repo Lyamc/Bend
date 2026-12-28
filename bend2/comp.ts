@@ -2798,7 +2798,7 @@ function c_units(): Unit[] {
   return [...FL.units.values()];
 }
 
-function c_header(segs: Seg[], clos: string[]): string {
+function c_header(segs: Seg[], clos: string[]): [string, string[]] {
   const arg = val_new([""], W64);
   const entries = [...segs, seg_new("IO~emit", BOX, [arg]),
     seg_new(CLO_APPLY, BOX, [arg, arg])];
@@ -2850,8 +2850,8 @@ function c_header(segs: Seg[], clos: string[]): string {
   `#define WL_TABLE ${entries.map((s) => `WL_X(${s.fid})`).join(" ")
     } WL_X(FID_EXIT)`, `#define MAIN_FID ${seg_fid("main")}`,
   `#define BLK_SHR ${Number(fact("type", "Array"))}`);
-  return [defs.join("\n"), ...[...FL.tabs].map(([r, i]) =>
-    `CONSTV u64 TAB_${i}[] = { ${r} };`)].join("\n\n");
+  return [[defs.join("\n"), ...[...FL.tabs].map(([r, i]) =>
+    `CONSTV u64 TAB_${i}[] = { ${r} };`)].join("\n\n"), ws];
 }
 
 export function compile_book(book: Bend.Book): string {
@@ -2868,7 +2868,7 @@ export function compile_book(book: Bend.Book): string {
   const dev = reach([...[...FL.bangs].map(seg_fid), ...wide ? clos : []]);
   const segs = all.filter((s) => !s.native && live.has(s.fid));
   const spins = all.filter((s) => s.native && live.has(s.fid));
-  const tabs = c_header(segs, clos);
+  const [tabs, ws] = c_header(segs, clos);
   // a spin may call one defined after it
   const img = [`CONSTV u64 STAT_IMG[] = { ${FL.img.join(", ") || 0} };`,
     spins.map((s) => s.head + ";").join("\n"),
@@ -2882,8 +2882,10 @@ export function compile_book(book: Bend.Book): string {
   }).join("\n\n");
   const reqs = [...FL.effs.values()].map(([m, src]) => c_ids(src, m)).join("");
   // emitted C names no ids, so only the runtime is scanned
-  const raw = c_ids(runtime_c("\0", "\0", "\0", "\0")).split("\0");
-  const c = String.raw({ raw }, tabs, img, text, reqs);
+  const tdefs = ws.map((r) => `#define ${r} (ws->${r})`).join("\n");
+  const tundefs = ws.map((r) => `#undef ${r}`).join("\n");
+  const raw = c_ids(runtime_c("\0", "\0", "\0", "\0", "\0", "\0")).split("\0");
+  const c = String.raw({ raw }, tabs, img, tdefs, text, tundefs, reqs);
   // keep nothing memoized: clang may run next while this process waits
   FL = file_new(book, false);
   return c;
@@ -3206,7 +3208,7 @@ function a32_ops(f: (k: string) => string): string {
 }
 
 const runtime_c = (tabs: string, spins: string, segs: string,
-  reqs: string) => String.raw`
+  reqs: string, tdefs: string, tundefs: string) => String.raw`
 
 // Imports
 // =======
@@ -3320,10 +3322,22 @@ ${WINPOSIX}
 #define LOCK(l)    while (__atomic_exchange_n(&(l), 1, __ATOMIC_ACQUIRE)) {}
 #define UNLOCK(l)  __atomic_store_n(&(l), 0, __ATOMIC_RELEASE)
 #endif
-#if DEVICE || defined(_WIN32) || defined(__ANDROID__) || defined(__FTLC__) || defined(BEND_NO_MUSTTAIL)
+#if defined(__has_attribute)
+#define BEND_HAS_MUSTTAIL __has_attribute(musttail)
+#else
+#define BEND_HAS_MUSTTAIL 0
+#endif
+#if DEVICE
 #define WL_CASE(F) case F: {
 #define WL_OPEN    {
 #define WL_JMP(F)  { fid = (F); break; }
+#define WL_DYN     WL_JMP
+#elif defined(_WIN32) || defined(__ANDROID__) || !BEND_HAS_MUSTTAIL || defined(__FTLC__) || defined(BEND_NO_MUSTTAIL) || !defined(__OPTIMIZE__)
+#define WL_TRAMP   1
+#define WL_FN      static Term
+#define WL_CASE(F) WL_FN WL_##F(WlState *ws) { Env e = ws->e; DEV Term* sp = ws->sp; u32 seq = ws->seq; u32 rn = ws->rn; (void)e; (void)sp; (void)seq; (void)rn;
+#define WL_OPEN    {
+#define WL_JMP(F)  { ws->sp = sp; ws->seq = seq; ws->rn = rn; ws->fid = (F); return 0; }
 #define WL_DYN     WL_JMP
 #else
 #define WL_FN      FAR PRESERVE(preserve_none) Term
@@ -4393,7 +4407,19 @@ ${spins}
 // Work
 // ====
 
-#if !DEVICE && !defined(_WIN32) && !defined(__ANDROID__) && !defined(__FTLC__) && !defined(BEND_NO_MUSTTAIL)
+#if defined(WL_TRAMP)
+#undef  WL_SPUN
+#define WL_SPUN } return 0;
+typedef struct { Env e; DEV Term* sp; u32 seq; u32 rn; u32 fid; WL_BANK } WlState;
+typedef Term (*WlFn)(WlState *ws);
+#define WL_X(F) WL_FN WL_##F(WlState *ws);
+WL_TABLE WL_X(FID_ENTER)
+#undef WL_X
+#define WL_X(F) WL_##F,
+static const WlFn wl_tab[] = { WL_TABLE };
+#undef WL_X
+FAR Term work_loop(Env e, DEV Term* sp, Term t, u32 seq);
+#elif !DEVICE
 #undef  WL_SPIN
 #undef  WL_SPUN
 #undef  WL_AGAIN
@@ -4412,16 +4438,39 @@ FAR Term work_loop(Env e, DEV Term* sp, Term t, u32 seq);
 #endif
 
 static Term work_loop(Env e, DEV Term* sp, Term t, u32 seq) {
+#if defined(WL_TRAMP)
+  WlState ws;
+  ws.e = e; ws.sp = sp; ws.seq = seq; ws.rn = 0; ws.r0 = t;
+  u32 fid = FID_ENTER;
+  for (u32 wpoll = 0;;) {
+    if (err_spun(e, &wpoll)) { return 0; }
+    ws.fid = ~0u;
+    Term res;
+    if (fid == FID_ENTER) {
+      res = WL_FID_ENTER(&ws);
+    } else if (fid < (u32)(sizeof(wl_tab) / sizeof(wl_tab[0]))) {
+      res = wl_tab[fid](&ws);
+    } else {
+      err_post(e.mem, ERR_FIDS);
+      return 0;
+    }
+    if (ws.fid == ~0u) { return res; }
+    fid = ws.fid;
+  }
+}
+${tdefs}
+#else
   WL_BANK
   u32 rn = 0;
   r0 = t;
-#if DEVICE || defined(_WIN32) || defined(__ANDROID__) || defined(__FTLC__) || defined(BEND_NO_MUSTTAIL)
+#if DEVICE
   u32 fid   = FID_ENTER;
   WL_SPIN
   switch (fid) {
 #else
   return WL_FID_ENTER(WL_ALL);
 }
+#endif
 #endif
 
 // Segments
@@ -4498,7 +4547,10 @@ ${segs}
     return task_deliver(e.mem, cont, idx, rv, n);
   }}
 
-#if DEVICE || defined(_WIN32) || defined(__ANDROID__) || defined(__FTLC__) || defined(BEND_NO_MUSTTAIL)
+#if defined(WL_TRAMP)
+${tundefs}
+#endif
+#if DEVICE
   default: {
     err_post(e.mem, ERR_FIDS);
     return 0;
