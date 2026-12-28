@@ -547,14 +547,37 @@ function term_const(t: HTerm): boolean {
 }
 
 function term_uses(tm: HTerm): Bend.PMap<number> {
-  return memo(FL.uses, tm, () => {
-    const t = term_force(tm);
-    const add = t.$ === "Mat" ? Math.max : (a: number, b: number) => a + b;
-    const u = term_kids(t).reduce((u, x) => Bend.pmap_union(u, term_uses(x),
-      add), t.$ === "Var" ? Bend.pmap_set(USE0, t.i, 1) : USE0);
-    return t.$ !== "Lam" && t.$ !== "Let" ? u
-      : term_open(t).ps.reduce((m, p) => Bend.pmap_set(m, p.i, 0), u);
-  });
+  const cached = FL.uses.get(tm);
+  if (cached !== undefined) return cached;
+  const stk: [HTerm, HTerm | null, HTerm[] | null][] = [[tm, null, null]];
+  while (stk.length > 0) {
+    const top = stk[stk.length - 1];
+    const cur = top[0];
+    if (FL.uses.has(cur)) { stk.pop(); continue; }
+    if (top[1] === null) {
+      const t = term_force(cur);
+      const kids = term_kids(t);
+      top[1] = t;
+      top[2] = kids;
+      for (let i = kids.length - 1; i >= 0; i--) {
+        if (!FL.uses.has(kids[i])) stk.push([kids[i], null, null]);
+      }
+    } else {
+      stk.pop();
+      const t = top[1];
+      const kids = top[2]!;
+      const add = t.$ === "Mat" ? Math.max : (a: number, b: number) => a + b;
+      let u = t.$ === "Var" ? Bend.pmap_set(USE0, t.i, 1) : USE0;
+      for (let i = 0; i < kids.length; i++) {
+        u = Bend.pmap_union(u, FL.uses.get(kids[i])!, add);
+      }
+      if (t.$ === "Lam" || t.$ === "Let") {
+        for (const p of term_open(t).ps) u = Bend.pmap_set(u, p.i, 0);
+      }
+      FL.uses.set(cur, u);
+    }
+  }
+  return FL.uses.get(tm)!;
 }
 
 function rest_use(rest: HTerm[], p: Of<"Var">): number {
@@ -746,7 +769,7 @@ function lay_of(A: HTerm | null): Lay {
     }
     FL.lays.set(key, BOX);
     const lay = lay_pack(tld.c.map((c) => [c.k, ctr_doms(c, t.x).map(lay_of)]));
-    return lay.ks.length > WIDE ? BOX : lay;
+    return lay.ks.length > 32 ? BOX : lay;
   });
 }
 
@@ -3297,7 +3320,7 @@ ${WINPOSIX}
 #define LOCK(l)    while (__atomic_exchange_n(&(l), 1, __ATOMIC_ACQUIRE)) {}
 #define UNLOCK(l)  __atomic_store_n(&(l), 0, __ATOMIC_RELEASE)
 #endif
-#if DEVICE || defined(_WIN32) || defined(__ANDROID__)
+#if DEVICE || defined(_WIN32) || defined(__ANDROID__) || defined(__FTLC__) || defined(BEND_NO_MUSTTAIL)
 #define WL_CASE(F) case F: {
 #define WL_OPEN    {
 #define WL_JMP(F)  { fid = (F); break; }
@@ -4370,7 +4393,7 @@ ${spins}
 // Work
 // ====
 
-#if !DEVICE && !defined(_WIN32) && !defined(__ANDROID__)
+#if !DEVICE && !defined(_WIN32) && !defined(__ANDROID__) && !defined(__FTLC__) && !defined(BEND_NO_MUSTTAIL)
 #undef  WL_SPIN
 #undef  WL_SPUN
 #undef  WL_AGAIN
@@ -4392,7 +4415,7 @@ static Term work_loop(Env e, DEV Term* sp, Term t, u32 seq) {
   WL_BANK
   u32 rn = 0;
   r0 = t;
-#if DEVICE || defined(_WIN32) || defined(__ANDROID__)
+#if DEVICE || defined(_WIN32) || defined(__ANDROID__) || defined(__FTLC__) || defined(BEND_NO_MUSTTAIL)
   u32 fid   = FID_ENTER;
   WL_SPIN
   switch (fid) {
@@ -4475,7 +4498,7 @@ ${segs}
     return task_deliver(e.mem, cont, idx, rv, n);
   }}
 
-#if DEVICE || defined(_WIN32) || defined(__ANDROID__)
+#if DEVICE || defined(_WIN32) || defined(__ANDROID__) || defined(__FTLC__) || defined(BEND_NO_MUSTTAIL)
   default: {
     err_post(e.mem, ERR_FIDS);
     return 0;
