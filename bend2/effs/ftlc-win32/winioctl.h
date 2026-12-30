@@ -1,0 +1,4 @@
+#ifndef FTLC_WINIOCTL_H
+#define FTLC_WINIOCTL_H
+#define FSCTL_SET_SPARSE 0x000900c4u
+#endif

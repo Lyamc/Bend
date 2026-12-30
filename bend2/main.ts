@@ -647,11 +647,31 @@ function cc_choice(): CcChoice {
   return { cc: found!, ftlc: cc_is_ftlc(found!), how };
 }
 
-// win_gui_c tells whether the generated C carries the Win32 window backend,
-// which FTLC cannot build: it does not define _WIN32 and has no Windows SDK
-// headers, so the window would not open.
-function win_gui_c(c: string): boolean {
-  return c.includes("RegisterClassW(") || c.includes('L"BendWin"');
+// ftlc_win32_files are the bundled Win32 shim (bend2/effs/ftlc-win32, from
+// bread's ftlc-win32). FTLC 0.5.4 on Windows defines __unix__, not _WIN32,
+// ships no Windows SDK headers, cannot link import libraries, has 4-byte
+// wchar_t and uses the System V calling convention, so without the shim
+// Bend's Win32 layer (WSAPoll sockets, the Win32 window backend) is skipped
+// or fails to build. The shim supplies the headers, finds the system DLLs
+// through the PEB, translates calls and callbacks between the two ABIs and
+// converts UTF-32 <-> UTF-16.
+const FTLC_WIN32_FILES = [
+  "bcrypt.h", "direct.h", "ftlc_win32.c", "io.h", "process.h", "shellapi.h",
+  "windows.h", "winioctl.h", "winsock2.h", "ws2tcpip.h", "sys/stat.h",
+];
+
+// ftlc_win32_dir writes the shim next to the generated C file and returns
+// that directory. A compiled bend.exe embeds effs, which ftlc cannot read,
+// so the files are copied out to a real directory for each build.
+function ftlc_win32_dir(beside: string): string {
+  const dst = path.join(path.dirname(beside), "ftlc-win32");
+  for (const rel of FTLC_WIN32_FILES) {
+    const src = new URL("./effs/ftlc-win32/" + rel, import.meta.url);
+    const out = path.join(dst, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, fs.readFileSync(src));
+  }
+  return dst;
 }
 
 // win_msvc_flags keeps a MinGW-default clang (MSYS2's, whose triple is
@@ -782,16 +802,10 @@ async function cli_build(bin: string, file: string): Promise<void> {
     cli_say(2, "bend: " + (droid ? "Android" : "GPU") + " builds use clang, so "
       + (build_cc !== "" ? "--cc " : "$BEND_CC=") + (build_cc || process.env.BEND_CC) + " is ignored\n");
   }
-  let use_ftlc = pick.ftlc;
-  // An explicit FTLC choice overrides the automatic Win32 GUI fallback, for
-  // programs that have their own FTLC-compatible window code.
-  if (use_ftlc && pick.how === "default" && win && win_gui_c(c)) {
-    cli_say(2, "warning: FTLC cannot build Win32 GUI programs (it has no Windows"
-      + " SDK headers and does not define _WIN32), so bend builds " + bin
-      + " with clang; use --cc ftlc to force FTLC\n");
-    use_ftlc = false;
-  }
-  const cc    = use_ftlc || pick.ftlc ? (use_ftlc ? pick.cc : cc_find(false)) : pick.cc;
+  // Win32 GUI programs build with FTLC too: on Windows an FTLC build gets
+  // the bundled Win32 shim (ftlc_win32_dir).
+  const use_ftlc = pick.ftlc;
+  const cc    = pick.cc;
   const objc  = mac && (bangs || /^#import /m.test(c))
     ? ["-x", "objective-c", "-fobjc-arc", "-fmodules"] : [];
   const libs  = win || droid ? [] : [["X11", "X11", "dl"], ["alsa", "asound"]].flatMap(([h, ...ls]) =>
@@ -837,7 +851,12 @@ async function cli_build(bin: string, file: string): Promise<void> {
     // Generated C has many unused variables, which clang does not warn about.
     // FTLC takes neither clang's --target/-rtlib nor the linker's
     // /STACK option; the benchmarks ran it as: ftlc --cache=off -O3 in.c -o out.
-    const code = await run_step(pick.cc, ["--cache=off", "-O3", "-Wno-unused-variable", file, "-o", path.resolve(out)]);
+    // On Windows, compile against the bundled Win32 shim with _WIN32 defined.
+    const shim = win && !droid ? ftlc_win32_dir(file) : "";
+    const code = await run_step(pick.cc, ["--cache=off", "-O3", "-Wno-unused-variable",
+      ...(shim !== "" ? ["-D_WIN32", "-I", shim] : []),
+      file, ...(shim !== "" ? [path.join(shim, "ftlc_win32.c")] : []),
+      "-o", path.resolve(out)]);
     if (code === 0 && STOP === undefined) {
       return;
     }

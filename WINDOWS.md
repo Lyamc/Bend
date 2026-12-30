@@ -61,9 +61,24 @@ CPU builds use FTLC when it is on `PATH` or installed at
 `C:\tools\ftlc\ftlc.exe`; otherwise they use clang. Use
 `bend file.bend --cc clang -o file.exe` or set `$env:BEND_CC = 'clang'` to
 choose clang. FTLC needs no `vcvars64.bat`. Clang is still needed for GPU
-builds, Android builds, and as the fallback for Win32 GUI programs and failed
-FTLC builds. See [Choosing the C compiler](README.md#choosing-the-c-compiler).
+builds, Android builds, and as the fallback for failed FTLC builds. See [Choosing the C compiler](README.md#choosing-the-c-compiler).
 
+## FTLC on Windows
+
+FTLC 0.5.4 on Windows defines `__unix__` rather than `_WIN32`, uses the
+System V ABI, has a 4-byte `wchar_t`, and ships no Windows headers or import
+libraries.
+
+On Windows, Bend automatically builds FTLC programs against the bundled shim in
+`bend2/effs/ftlc-win32`. It resolves Win32 functions at runtime, bridges calls
+and callbacks between the two ABIs, converts text to and from UTF-16, translates
+file open flags, and synchronizes `errno` after failing C runtime calls.
+
+This lets FTLC programs use Bend's native Windows networking and window code.
+In a 2000-repeat bplay run at `-O1`, execution time dropped from 12.35 s to
+1.94 s, mainly because networking now waits with WSAPoll. Window apps now build
+with FTLC by default too. To opt out, use `bend file.bend --cc clang -o file.exe`
+or set `$env:BEND_CC = 'clang'`.
 ## Build notes
 
 - Generated C is one file. On Windows it embeds a POSIX shim
