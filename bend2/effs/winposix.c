@@ -300,13 +300,22 @@ static LONG CALLBACK win_veh(PEXCEPTION_POINTERS x) {
   return EXCEPTION_CONTINUE_SEARCH;
 }
 
+static volatile LONG win_veh_once = 0;
+
+static void win_veh_init(void) {
+  if (InterlockedCompareExchange(&win_veh_once, 1, 0) != 0) {
+    return;
+  }
+  AddVectoredExceptionHandler(1, win_veh);
+}
+
 static void win_init(void) {
+  win_veh_init();
   if (InterlockedCompareExchange(&win_once, 1, 0) != 0) {
     return;
   }
   WSADATA w;
   WSAStartup(MAKEWORD(2, 2), &w);
-  AddVectoredExceptionHandler(1, win_veh);
 }
 
 // A redirected standard stream carries bytes, not text: the interpreter
@@ -362,7 +371,7 @@ static void* mmap(void* addr, size_t len, int prot, int flags, int fd, long off)
   (void)prot;
   (void)flags;
   (void)off;
-  win_init();
+  win_veh_init();
   if (fd >= 0) {
     HANDLE h = (HANDLE)_get_osfhandle(fd);
     HANDLE m = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
