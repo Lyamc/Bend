@@ -16,6 +16,7 @@
 #elif defined(__linux__)
 #include <alsa/asoundlib.h>
 #elif defined(_WIN32)
+#pragma comment(lib, "winmm.lib")
 #pragma push_macro("FAR")
 #pragma push_macro("NEAR")
 #undef FAR
@@ -38,6 +39,7 @@ typedef struct {
   pthread_t    pump;
   _Atomic(u32) done;
 #elif defined(_WIN32)
+#pragma comment(lib, "winmm.lib")
   HWAVEOUT     unit;
   pthread_t    pump;
   _Atomic(u32) done;
@@ -189,6 +191,7 @@ static void io_ring_free(IoRing* p) {
 }
 
 #elif defined(_WIN32)
+#pragma comment(lib, "winmm.lib")
 
 // A thread feeds waveOut 256 float32 stereo frames at a time. The device
 // blocks in waveOutWrite, so the ring drains at the device's clock. The

@@ -34,10 +34,6 @@
 #include <bcrypt.h>
 
 #pragma comment(lib, "ws2_32.lib")
-#pragma comment(lib, "user32.lib")
-#pragma comment(lib, "gdi32.lib")
-#pragma comment(lib, "winmm.lib")
-#pragma comment(lib, "bcrypt.lib")
 
 // Every lane speaks POSIX errno numbers: the tests accept the macOS or Linux
 // code (EILSEQ 92 or 84, ENOTSUP 45 or 95), and the JS lane answers the same.

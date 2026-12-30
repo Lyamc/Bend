@@ -3,6 +3,8 @@
 
 #ifdef __linux__
 #include <sys/random.h>
+#elif defined(_WIN32)
+#pragma comment(lib, "bcrypt.lib")
 #endif
 
 // One word from the host's entropy source: getrandom never returns short

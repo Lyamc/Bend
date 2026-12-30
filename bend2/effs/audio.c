@@ -18,6 +18,7 @@
 #elif defined(__ANDROID__)
 #include <aaudio/AAudio.h>
 #elif defined(_WIN32)
+#pragma comment(lib, "winmm.lib")
 #pragma push_macro("FAR")
 #pragma push_macro("NEAR")
 #undef FAR
@@ -42,6 +43,7 @@ typedef struct {
 #elif defined(__ANDROID__)
   AAudioStream* unit;
 #elif defined(_WIN32)
+#pragma comment(lib, "winmm.lib")
   HWAVEOUT     unit;
   pthread_t    pump;
   _Atomic(u32) done;
@@ -193,6 +195,7 @@ static void io_ring_free(IoRing* p) {
 }
 
 #elif defined(_WIN32)
+#pragma comment(lib, "winmm.lib")
 
 // A thread feeds waveOut 256 float32 stereo frames at a time. The device
 // blocks in waveOutWrite, so the ring drains at the device's clock. The

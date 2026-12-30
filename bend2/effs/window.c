@@ -3,6 +3,10 @@
 
 // All window effects share this source; each entry is present only when
 // its effect is reachable.
+#ifdef _WIN32
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#endif
 
 // An event: its constructor's id, then its fields as the compiler lays
 // them out (a Tool inline, as its tag and five words).

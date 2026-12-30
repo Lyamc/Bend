@@ -14,6 +14,8 @@
 #import <AVFoundation/AVFoundation.h>
 #elif defined(__linux__)
 #include <alsa/asoundlib.h>
+#elif defined(_WIN32)
+#pragma comment(lib, "winmm.lib")
 #endif
 
 typedef struct {
