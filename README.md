@@ -151,6 +151,34 @@ Hints:
 
 Bend works best on the back-end, on Linux or macOS.
 
+### Choosing the C compiler
+
+This fork uses **FTLC** by default for native CPU builds when it is installed:
+`ftlc` on `PATH`, or on Windows also `C:\tools\ftlc\ftlc.exe`. If FTLC is not
+installed, it uses clang. `--cc` overrides `$BEND_CC`, which overrides the
+default. Either setting accepts `ftlc`, `clang`, or a compiler name or path.
+
+```bash
+bend file.bend -o file                 # FTLC if installed, otherwise clang
+bend file.bend --cc clang -o file      # use clang for this build
+BEND_CC=clang bend file.bend -o file   # use clang through the environment
+```
+
+In PowerShell, `$env:BEND_CC = 'clang'` sets it for the current shell, and
+`Remove-Item Env:BEND_CC` restores the default.
+
+- FTLC runs as `ftlc --cache=off -O3 -Wno-unused-variable file.c -o file`,
+  without a Visual Studio developer prompt. FTLC suppresses unused-variable warnings, which are common in generated C.
+- GPU `!` builds and `--target android` builds always use clang.
+- By default, programs using Bend's Win32 window backend use clang and print a
+  warning, because FTLC 0.5.4 does not define `_WIN32` and has no Windows SDK
+  headers. Explicitly selecting FTLC with `--cc ftlc` (or by path) or
+  `$BEND_CC=ftlc` forces FTLC for these programs too, for example when the
+  program has its own `__FTLC__` window code.
+- If an FTLC build fails, Bend prints a one-line warning and retries with clang.
+- A missing compiler named by `--cc` or `$BEND_CC` is an error.
+- `$CC` still chooses which clang to use when clang is selected.
+
 # Examples
 
 ### Syntax == Python + dependent types
@@ -260,7 +288,7 @@ def add_zero(x):
 - The checker has no proof and may have bugs; `--verdict` uses a proven kernel.
 - Laws are proven about Bend's semantics. The backends can still differ, for example in F32 NaN. See WONTFIX.
 - `--verdict` checks the translated terms, the parser and translation into the kernel are not proven.
-- A binary needs clang 14+; ! needs 19+, Metal or CUDA 12.
+- A CPU binary needs FTLC or clang 14+ (FTLC is the default when installed); ! needs clang 19+, Metal or CUDA 12.
 - This fork runs on native Windows (clang 14+ / LLVM; see WINDOWS.md). GPU `!` still needs clang 19+ and CUDA 12+. On Linux, Window and Audio need X11 and ALSA headers.
 - A hub package is a hash, unless its author names and versions it after `bend login`.
 - Error messages are terse; no debugger, profiler or REPL.

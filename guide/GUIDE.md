@@ -546,7 +546,8 @@ Bend is a single command:
 
 ```bash
 bend file.bend            # check; run main (IO compiled; a value normalized)
-bend file.bend -o file    # compile to a native binary (clang 14+; 19+ with `!`)
+bend file.bend -o file    # compile to a native binary (FTLC if installed, else clang 14+; clang 19+ with `!`)
+bend file.bend --cc clang -o file # choose the C compiler (ftlc, clang or a path); else $BEND_CC
 bend file.bend -o file.c  # emit the C source instead
 bend file.bend -o file.js # emit the JS source instead
 bend file.bend -o f.mjs   # emit an ES module of its non-IO defs, for JS to import

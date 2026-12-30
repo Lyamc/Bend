@@ -170,7 +170,7 @@ difference between two reads means the same on every lane.
 
 ## Building the C yourself
 
-`bend x.bend -o x` builds with a fixed command and takes no flags. When
+`bend x.bend -o x` takes no arbitrary compiler flags. When
 your `.c` calls a library, or the binary needs a flag, emit the C and build
 it yourself:
 
@@ -179,7 +179,10 @@ bend x.bend -o x.c
 clang -std=c11 -O3 x.c -lpthread -lm -o x
 ```
 
-That is the command `bend` runs, with clang 14 or newer. Some programs need
+That is the command `bend` runs on Unix when it uses clang 14 or newer
+(`--cc clang` or `$BEND_CC=clang`). With FTLC installed, CPU builds use
+`ftlc --cache=off -O3 -Wno-unused-variable x.c -o x` by default (`--cc ftlc`
+selects it explicitly). Some programs need
 more:
 
 - A window on Linux: add `-lX11 -ldl`. Audio on Linux: add `-lasound`.

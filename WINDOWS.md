@@ -14,7 +14,7 @@ the `bend1-windows` branch.
 | Path | Status |
 | --- | --- |
 | `bend file.bend` (check + JS run) | Yes. Needs [Bun](https://bun.sh) 1.2+. |
-| `bend file.bend -o out.exe` (CPU) | Yes. Needs clang 14+ targeting `x86_64-pc-windows-msvc`. |
+| `bend file.bend -o out.exe` (CPU) | Yes. Uses FTLC if installed; otherwise clang 14+ targeting `x86_64-pc-windows-msvc`. |
 | TCP / UDP / files / print / channels | Yes (Winsock + CRT). |
 | `Process.run` | Yes (`CreateProcess`, no shell). |
 | `Window.open` / frames / fullscreen / grab | Yes (Win32). |
@@ -54,6 +54,15 @@ You can also run without installing:
 ```powershell
 bun bend2/main.ts demos/io_hello_world/main.bend
 ```
+
+## Choosing the C compiler
+
+CPU builds use FTLC when it is on `PATH` or installed at
+`C:\tools\ftlc\ftlc.exe`; otherwise they use clang. Use
+`bend file.bend --cc clang -o file.exe` or set `$env:BEND_CC = 'clang'` to
+choose clang. FTLC needs no `vcvars64.bat`. Clang is still needed for GPU
+builds, Android builds, and as the fallback for Win32 GUI programs and failed
+FTLC builds. See [Choosing the C compiler](README.md#choosing-the-c-compiler).
 
 ## Build notes
 

@@ -39,11 +39,17 @@ const BUILD = "";
 // --target android: the ABI is chosen by name, the NDK's clang does the rest
 let build_target = "";
 
+// --cc <path|ftlc|clang>: the C compiler for a CPU build. It wins over
+// $BEND_CC; with neither, a CPU build uses FTLC when it is installed and
+// clang otherwise (see cc_choice).
+let build_cc = "";
+
 // the commands, one row each: [usage, what it does]; bend guide stays last
 const USAGE = [
   ["bend <file.bend> [args]", "check the file, then run main with args"],
   ["bend <file.bend> -o <out>", "build a binary, or C, JS, .mjs or BendTT by extension"],
   ["bend <file.bend> --target android -o <out>", "cross-build for an Android phone (also android-x86_64, android-arm)"],
+  ["bend <file.bend> --cc <compiler> -o <out>", "build with ftlc, clang, or a compiler path (else $BEND_CC, else FTLC if installed)"],
   ["bend <file.bend> --check-only", "check the file and its imports; run nothing"],
   ["bend <file.bend> --verdict", "check it, then recheck it with the proven kernel"],
   ["bend <file.bend> --publish [<name>@<version>]", "publish the file and its imports; a name needs login"],
@@ -275,6 +281,16 @@ async function cli_file(args: string[]): Promise<void> {
     } else if (a === "--target") {
       i += 1;
       build_target = args[i] ?? cli_fail("--target needs a target");
+    } else if (a === "--cc" || a.startsWith("--cc=")) {
+      if (a === "--cc") {
+        i += 1;
+        build_cc = args[i] ?? cli_fail("--cc needs a compiler: ftlc, clang, or a path");
+      } else {
+        build_cc = a.slice(5);
+      }
+      if (build_cc === "") {
+        cli_fail("--cc needs a compiler: ftlc, clang, or a path");
+      }
     } else if (a === "--") {
       argv.push(...args.splice(i + 1));
     } else if (a.startsWith("-")) {
@@ -542,6 +558,102 @@ function cc_find(gpu: boolean): string {
     + " on PATH (GPU binaries need clang 19+)";
 }
 
+// cc_choice picks the C compiler for a CPU build on this host. --cc wins,
+// then $BEND_CC, then the default: FTLC when it is on PATH or, on Windows,
+// at C:\\tools\\ftlc\\ftlc.exe, else clang as cc_find finds it. "ftlc" and
+// "clang" name those compilers; anything else is a compiler path or name,
+// taken as FTLC when its file name or its --version says ftlc.
+type CcChoice = { cc: string; ftlc: boolean; how: string };
+
+function cc_is_file(p: string): boolean {
+  try {
+    if (!fs.statSync(p).isFile()) {
+      return false;
+    }
+    if (process.platform !== "win32") {
+      fs.accessSync(p, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function cc_resolve(name: string): string | undefined {
+  const win = process.platform === "win32";
+  const names = win && path.extname(name) === "" ? [name + ".exe", name] : [name];
+  if (/[\\/]/.test(name) || (win && /^[A-Za-z]:/.test(name))) {
+    for (const n of names) {
+      const p = path.resolve(n);
+      if (cc_is_file(p)) {
+        return p;
+      }
+    }
+    return undefined;
+  }
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    for (const n of dir === "" ? [] : names) {
+      const p = path.resolve(dir, n);
+      if (cc_is_file(p)) {
+        return p;
+      }
+    }
+  }
+  return undefined;
+}
+
+function ftlc_find(): string | undefined {
+  const found = cc_resolve("ftlc");
+  if (found !== undefined) {
+    return found;
+  }
+  const fixed = "C:\\tools\\ftlc\\ftlc.exe";
+  return process.platform === "win32" && cc_is_file(fixed) ? fixed : undefined;
+}
+
+function cc_is_ftlc(cc: string): boolean {
+  if (/^ftlc/i.test(path.basename(cc))) {
+    return true;
+  }
+  const [, out] = Safe.run_read(cc, ["--version"]);
+  return /^\s*ftlc\b/im.test(out);
+}
+
+function cc_choice(): CcChoice {
+  const flag = build_cc;
+  const env  = process.env.BEND_CC ?? "";
+  const want = flag !== "" ? flag : env;
+  const how  = flag !== "" ? "--cc" : "$BEND_CC";
+  if (want === "") {
+    const f = ftlc_find();
+    return f !== undefined ? { cc: f, ftlc: true, how: "default" }
+      : { cc: cc_find(false), ftlc: false, how: "default" };
+  }
+  if (want.toLowerCase() === "clang") {
+    return { cc: cc_find(false), ftlc: false, how };
+  }
+  if (want.toLowerCase() === "ftlc") {
+    const f = ftlc_find();
+    if (f === undefined) {
+      cli_fail(how + " asks for ftlc, but ftlc is not on PATH"
+        + (process.platform === "win32" ? " or at C:\\tools\\ftlc\\ftlc.exe" : ""));
+    }
+    return { cc: f!, ftlc: true, how };
+  }
+  const found = cc_resolve(want);
+  if (found === undefined) {
+    cli_fail(how + " names " + want + ", but that compiler was not found or is not executable");
+  }
+  return { cc: found!, ftlc: cc_is_ftlc(found!), how };
+}
+
+// win_gui_c tells whether the generated C carries the Win32 window backend,
+// which FTLC cannot build: it does not define _WIN32 and has no Windows SDK
+// headers, so the window would not open.
+function win_gui_c(c: string): boolean {
+  return c.includes("RegisterClassW(") || c.includes('L"BendWin"');
+}
+
 // win_msvc_flags keeps a MinGW-default clang (MSYS2's, whose triple is
 // x86_64-w64-windows-gnu) usable for the Windows port. The generated C links
 // ws2_32 and friends with `#pragma comment`, which only an MSVC-target clang
@@ -661,7 +773,25 @@ async function cli_build(bin: string, file: string): Promise<void> {
   if (uses && droid) {
     cli_say(2, "bend: android has no GPU lane, so ! runs on the phone's cores\n");
   }
-  const cc    = droid ? android_cc() : cc_find(bangs);
+  // GPU and Android builds stay on clang; CPU builds follow --cc, $BEND_CC
+  // and the FTLC default (cc_choice).
+  const pick: CcChoice = droid || bangs
+    ? { cc: droid ? android_cc() : cc_find(true), ftlc: false, how: "" }
+    : cc_choice();
+  if ((droid || bangs) && (build_cc !== "" || (process.env.BEND_CC ?? "") !== "")) {
+    cli_say(2, "bend: " + (droid ? "Android" : "GPU") + " builds use clang, so "
+      + (build_cc !== "" ? "--cc " : "$BEND_CC=") + (build_cc || process.env.BEND_CC) + " is ignored\n");
+  }
+  let use_ftlc = pick.ftlc;
+  // An explicit FTLC choice overrides the automatic Win32 GUI fallback, for
+  // programs that have their own FTLC-compatible window code.
+  if (use_ftlc && pick.how === "default" && win && win_gui_c(c)) {
+    cli_say(2, "warning: FTLC cannot build Win32 GUI programs (it has no Windows"
+      + " SDK headers and does not define _WIN32), so bend builds " + bin
+      + " with clang; use --cc ftlc to force FTLC\n");
+    use_ftlc = false;
+  }
+  const cc    = use_ftlc || pick.ftlc ? (use_ftlc ? pick.cc : cc_find(false)) : pick.cc;
   const objc  = mac && (bangs || /^#import /m.test(c))
     ? ["-x", "objective-c", "-fobjc-arc", "-fmodules"] : [];
   const libs  = win || droid ? [] : [["X11", "X11", "dl"], ["alsa", "asound"]].flatMap(([h, ...ls]) =>
@@ -673,7 +803,7 @@ async function cli_build(bin: string, file: string): Promise<void> {
   ] : [];
   const out   = win && !droid && !/\.[A-Za-z0-9]+$/.test(bin) ? bin + ".exe" : bin;
   const cpu = [...objc,
-    ...(droid ? ["--target=" + triple + "28"] : win ? win_msvc_flags(cc) : []),
+    ...(droid ? ["--target=" + triple + "28"] : win && !use_ftlc ? win_msvc_flags(cc) : []),
     "-std=c11", ...(droid ? ["-O1"] : ["-O3"]), file,
     // The host work loop is one huge function. Windows reserves 256 MiB.
     // Android -O3 spins in smb_close after a good first range, so the
@@ -693,9 +823,7 @@ async function cli_build(bin: string, file: string): Promise<void> {
         if (!dll) return [];
         return ["-Wl,/DELAYLOAD:" + dll, msvc_lib() ?? "delayimp.lib"];
       })() : [])];
-  const steps: [string, string[]][] = bangs
-    ? [[cc, gpu], [path.resolve(out), ["+RTS", "--gpu-build"]]] : [[cc, cpu]];
-  for (const [cmd, args] of steps) {
+  const run_step = async (cmd: string, args: string[]): Promise<unknown> => {
     const run = child.spawn(cmd, args, { stdio: "inherit", detached: !win,
       windowsHide: true,
       env: { ...process.env, BENDRTS: "", TMPDIR: path.dirname(file) } });
@@ -703,6 +831,43 @@ async function cli_build(bin: string, file: string): Promise<void> {
     const code = await new Promise((done) =>
       run.on("close", done).on("error", done));
     STEP = undefined;
+    return code;
+  };
+  if (use_ftlc) {
+    // Generated C has many unused variables, which clang does not warn about.
+    // FTLC takes neither clang's --target/-rtlib nor the linker's
+    // /STACK option; the benchmarks ran it as: ftlc --cache=off -O3 in.c -o out.
+    const code = await run_step(pick.cc, ["--cache=off", "-O3", "-Wno-unused-variable", file, "-o", path.resolve(out)]);
+    if (code === 0 && STOP === undefined) {
+      return;
+    }
+    if (STOP !== undefined) {
+      throw "Error: " + path.basename(pick.cc) + " failed to build " + bin;
+    }
+    const why = typeof code === "number" ? "exit code " + code
+      : code === null ? "it was killed"
+      : "it did not run (" + ((code as NodeJS.ErrnoException)?.code ?? String(code)) + ")";
+    let clang: string;
+    try {
+      clang = cc_find(false);
+    } catch (e) {
+      throw "Error: " + path.basename(pick.cc) + " failed to build " + bin
+        + " (" + why + "), and there is no clang to retry with";
+    }
+    cli_say(2, "warning: FTLC (" + pick.cc + ") failed to build " + bin + " (" + why
+      + "), retrying with clang (" + clang + ")\n");
+    // cpu has no FTLC-specific flags; add clang's own MSVC-target flags.
+    const retry = win ? [...win_msvc_flags(clang), ...cpu] : cpu;
+    const again = await run_step(clang, retry);
+    if (again !== 0 || STOP !== undefined) {
+      throw "Error: " + path.basename(clang) + " failed to build " + bin;
+    }
+    return;
+  }
+  const steps: [string, string[]][] = bangs
+    ? [[cc, gpu], [path.resolve(out), ["+RTS", "--gpu-build"]]] : [[cc, cpu]];
+  for (const [cmd, args] of steps) {
+    const code = await run_step(cmd, args);
     if (code !== 0 || STOP !== undefined) {
       throw "Error: " + path.basename(cmd) + " failed to build " + bin;
     }
