@@ -1503,7 +1503,7 @@ static ssize_t pread(int fd, void* buf, size_t n, off_t off) {
   return r;
 }
 
-static ssize_t getrandom(void* buf, size_t n, unsigned flags) {
+static inline ssize_t getrandom(void* buf, size_t n, unsigned flags) {
   (void)flags;
   NTSTATUS st = BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)n,
     BCRYPT_USE_SYSTEM_PREFERRED_RNG);
@@ -1603,6 +1603,7 @@ static const char* win_strerror(int e) {
   }
 }
 
+#ifdef BEND_CUDA
 static void cuda_load(void) {
   const char* home = getenv("CUDA_PATH");
   if (home == NULL) {
@@ -1634,5 +1635,6 @@ static void cuda_load(void) {
 static void __attribute__((constructor)) cuda_load_use(void) {
   cuda_load();
 }
+#endif
 
 #endif
