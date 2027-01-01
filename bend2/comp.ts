@@ -2886,7 +2886,8 @@ export function compile_book(book: Bend.Book): string {
   const tdefs = ws.map((r) => `#define ${r} (ws->${r})`).join("\n");
   const tundefs = ws.map((r) => `#undef ${r}`).join("\n");
   const raw = c_ids(runtime_c("\0", "\0", "\0", "\0", "\0", "\0")).split("\0");
-  const c = String.raw({ raw }, tabs, img, tdefs, text, tundefs, reqs);
+  const c0 = String.raw({ raw }, tabs, img, tdefs, text, tundefs, reqs);
+  const c = c0.replace("__BEND_GPU_HASH__", `0x${Bun.hash.wyhash(c0, 0n).toString(16)}ull`);
   // keep nothing memoized: clang may run next while this process waits
   FL = file_new(book, false);
   return c;
@@ -3335,11 +3336,25 @@ ${WINPOSIX}
 #define WL_DYN     WL_JMP
 #elif defined(_WIN32) || defined(__ANDROID__) || !BEND_HAS_MUSTTAIL || defined(__FTLC__) || defined(BEND_NO_MUSTTAIL) || !defined(__OPTIMIZE__)
 #define WL_TRAMP   1
+#if defined(_WIN32) && BEND_HAS_MUSTTAIL && !defined(__FTLC__) && !defined(BEND_NO_MUSTTAIL) && defined(__OPTIMIZE__)
+#define WL_TRAMP_MT 1
+#if __has_attribute(preserve_none)
+#define WL_TRAMP_CC __attribute__((preserve_none))
+#else
+#define WL_TRAMP_CC
+#endif
+#define WL_FN      static __attribute__((noinline)) WL_TRAMP_CC Term
+#define WL_CASE(F) WL_FN WL_##F(WlState *ws, DEV Term* sp, u32 seq, u32 rn) { Env e = ws->e; (void)e; (void)sp; (void)seq; (void)rn;
+#define WL_OPEN    {
+#define WL_JMP(F)  __attribute__((musttail)) return WL_##F(ws, sp, seq, rn)
+#define WL_DYN(F)  __attribute__((musttail)) return wl_tab[F](ws, sp, seq, rn)
+#else
 #define WL_FN      static Term
-#define WL_CASE(F) WL_FN WL_##F(WlState *ws) { Env e = ws->e; DEV Term* sp = ws->sp; u32 seq = ws->seq; u32 rn = ws->rn; (void)e; (void)sp; (void)seq; (void)rn;
+#define WL_CASE(F) WL_FN WL_##F(WlState *ws, DEV Term* sp, u32 seq, u32 rn) { Env e = ws->e; (void)e; (void)sp; (void)seq; (void)rn;
 #define WL_OPEN    {
 #define WL_JMP(F)  { ws->sp = sp; ws->seq = seq; ws->rn = rn; ws->fid = (F); return 0; }
 #define WL_DYN     WL_JMP
+#endif
 #else
 #define WL_FN      FAR PRESERVE(preserve_none) Term
 #define WL_CASE(F) WL_FN WL_##F(WL_SIG) {
@@ -3509,10 +3524,14 @@ static id<MTLComputePipelineState> gpu_pso;
 static id<MTLBuffer>               gpu_buf;
 static id<MTLComputeCommandEncoder> gpu_enc;
 #elif BEND_CUDA
-static CUdevice   gpu_dev;
-static CUmodule   gpu_lib;
-static CUfunction gpu_pso;
+static CUdevice    gpu_dev;
+static CUmodule    gpu_lib;
+static CUfunction  gpu_pso;
 static CUdeviceptr gpu_front;
+static CUdeviceptr gpu_mem;
+static bool        gpu_managed;
+static bool        gpu_ctx_held;
+static u32         gpu_r0_put;
 #endif
 static bool io_gpu;
 static DEV Term*  io_stk;
@@ -4334,7 +4353,11 @@ INLINE void turn_set(DEV u64* H, u64 f) {
 // Task
 // ====
 
+#if DEVICE
 INLINE u64 task_node(Env e, u32 fid, Term cont, u32 idx, u32 rem) {
+#else
+FAR u64 task_node(Env e, u32 fid, Term cont, u32 idx, u32 rem) {
+#endif
   u32 ar  = fid_arity(fid);
   u64 loc = heap_alloc(e, cls_fit(ar + 2));
   for (u32 i = 0; rem && i < ar; i += 1) {
@@ -4412,8 +4435,12 @@ ${spins}
 #undef  WL_SPUN
 #define WL_SPUN } return 0;
 typedef struct { Env e; DEV Term* sp; u32 seq; u32 rn; u32 fid; WL_BANK } WlState;
-typedef Term (*WlFn)(WlState *ws);
-#define WL_X(F) WL_FN WL_##F(WlState *ws);
+#if defined(WL_TRAMP_MT)
+typedef Term (WL_TRAMP_CC *WlFn)(WlState *ws, DEV Term* sp, u32 seq, u32 rn);
+#else
+typedef Term (*WlFn)(WlState *ws, DEV Term* sp, u32 seq, u32 rn);
+#endif
+#define WL_X(F) WL_FN WL_##F(WlState *ws, DEV Term* sp, u32 seq, u32 rn);
 WL_TABLE WL_X(FID_ENTER)
 #undef WL_X
 #define WL_X(F) WL_##F,
@@ -4442,22 +4469,26 @@ static Term work_loop(Env e, DEV Term* sp, Term t, u32 seq) {
 #if defined(WL_TRAMP)
   WlState ws;
   ws.e = e; ws.sp = sp; ws.seq = seq; ws.rn = 0; ws.r0 = t;
-  u32 fid = FID_ENTER;
+#if defined(WL_TRAMP_MT)
+  return WL_FID_ENTER(&ws, sp, seq, 0);
+#else
+  ws.fid = ~0u;
+  Term res = WL_FID_ENTER(&ws, sp, seq, 0);
+  if (__builtin_expect(ws.fid == ~0u, 0)) { return res; }
+  u32 fid = ws.fid;
   for (u32 wpoll = 0;;) {
-    if (err_spun(e, &wpoll)) { return 0; }
+    if (__builtin_expect(err_spun(e, &wpoll), 0)) { return 0; }
     ws.fid = ~0u;
-    Term res;
-    if (fid == FID_ENTER) {
-      res = WL_FID_ENTER(&ws);
-    } else if (fid < (u32)(sizeof(wl_tab) / sizeof(wl_tab[0]))) {
-      res = wl_tab[fid](&ws);
+    if (__builtin_expect(fid < (u32)(sizeof(wl_tab) / sizeof(wl_tab[0])), 1)) {
+      res = wl_tab[fid](&ws, ws.sp, ws.seq, ws.rn);
     } else {
       err_post(e.mem, ERR_FIDS);
       return 0;
     }
-    if (ws.fid == ~0u) { return res; }
+    if (__builtin_expect(ws.fid == ~0u, 0)) { return res; }
     fid = ws.fid;
   }
+#endif
 }
 ${tdefs}
 #else
@@ -5121,14 +5152,12 @@ static void gpu_pass(u64* H) {
   }
 }
 
+#define gpu_free()
+
 #elif BEND_CUDA
 
 static u64 gpu_hash(void) {
-  u64 key = 14695981039346656037ull ^ CUBE_LOG;
-  for (const char* p = BEND_SRC; *p != 0; p += 1) {
-    key = (key ^ (u8)*p) * 1099511628211ull;
-  }
-  return key;
+  return __BEND_GPU_HASH__ ^ ((u64)CUBE_LOG * 1099511628211ull);
 }
 
 #define GPU_CHECK(fn, ...) do { \
@@ -5146,9 +5175,7 @@ static const char* gpu_probe(void) {
   GPU_CHECK(cuDeviceGet, &gpu_dev, 0);
   GPU_CHECK(cuDeviceGetAttribute, &managed,
     CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS, gpu_dev);
-  if (managed == 0) {
-    return "CUDA device lacks concurrent managed access (WSL2 lacks it)";
-  }
+  gpu_managed = managed != 0;
   int l2 = 1 << 23;
   cuDeviceGetAttribute(&l2, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, gpu_dev);
   int units = l2 >> 16;
@@ -5160,6 +5187,7 @@ static const char* gpu_probe(void) {
     why = "cuCtxSetCurrent";
     goto fail;
   }
+  gpu_ctx_held = true;
   return NULL;
 fail:;
   const char* name = NULL;
@@ -5172,7 +5200,27 @@ fail:;
 
 #undef GPU_CHECK
 
+static void gpu_commit(void* p, u64 bytes) {
+#ifdef _WIN32
+  if (bytes != 0 && VirtualAlloc(p, bytes, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+    err_fail("corpus commit failed");
+  }
+#else
+  (void)p;
+  (void)bytes;
+#endif
+}
+
 static u64* gpu_map(u64 bytes) {
+  if (!gpu_managed) {
+    u64* h = pool_mmap(bytes);
+    if (cuMemAlloc(&gpu_mem, bytes) != CUDA_SUCCESS
+      || cuMemsetD8Async(gpu_mem, 0, STAK_OFF * 8, NULL) != CUDA_SUCCESS) {
+      err_fail("corpus reservation failed");
+    }
+    gpu_r0_put = 0;
+    return h;
+  }
   CUdeviceptr p = 0;
   if (cuMemAllocManaged(&p, bytes, CU_MEM_ATTACH_GLOBAL) != CUDA_SUCCESS) {
     err_fail("corpus reservation failed");
@@ -5233,13 +5281,25 @@ static bool gpu_make(const char* path) {
 
 static u64 gpu_span(void) {
   size_t span = 0;
+  if (!gpu_managed) {
+    size_t free_mem = 0;
+    if (cuMemGetInfo(&free_mem, &span) == CUDA_SUCCESS && free_mem != 0) {
+      u64 budget = (free_mem / 4) * 3;
+      return budget < (512ull << 20) ? budget : (512ull << 20);
+    }
+  }
   cuDeviceTotalMem(&span, gpu_dev);
-  return span;
+  return !gpu_managed && span > (512ull << 20) ? (512ull << 20) : span;
 }
 
 static void gpu_load(u64 bytes) {
+  (void)bytes;
   const char* path = gpu_path();
-  int         fd   = open(path, O_RDONLY);
+  int         fd   = open(path, O_RDONLY
+#ifdef _WIN32
+    | O_BINARY
+#endif
+  );
   struct stat st   = { 0 };
   u64         key  = 0;
   char*       bin  = fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 8 ? NULL
@@ -5247,8 +5307,15 @@ static void gpu_load(u64 bytes) {
   if (bin != NULL && bin != MAP_FAILED) {
     memcpy(&key, bin, 8);
   }
-  if (key != gpu_hash()
-    || cuModuleLoadData(&gpu_lib, bin + 8) != CUDA_SUCCESS) {
+  bool ok = key == gpu_hash() && bin != NULL && bin != MAP_FAILED
+    && cuModuleLoadData(&gpu_lib, bin + 8) == CUDA_SUCCESS;
+  if (bin != NULL && bin != MAP_FAILED) {
+    munmap(bin, st.st_size);
+  }
+  if (fd >= 0) {
+    close(fd);
+  }
+  if (!ok) {
     gpu_note(path);
     gpu_make(path);
   }
@@ -5257,28 +5324,140 @@ static void gpu_load(u64 bytes) {
     != CUDA_SUCCESS) {
     err_fail("cannot load the GPU program");
   }
+  if (!gpu_managed && STAT_LEN != 0) {
+    u64 nbytes = (u64)STAT_LEN * sizeof(u64);
+    gpu_commit(CORPUS + STAT_OFF, nbytes);
+    if (cuMemcpyHtoD(gpu_mem + STAT_OFF * 8, CORPUS + STAT_OFF, nbytes)
+      != CUDA_SUCCESS) {
+      err_fail("device static upload failed");
+    }
+  }
 }
 
 static void gpu_kernel(u32 pass, u32 at) {
-  void* args[] = { &CORPUS, &pass, &at };
+  void* mem    = gpu_managed ? (void*)&CORPUS : (void*)&gpu_mem;
+  void* args[] = { mem, &pass, &at };
   if (cuLaunchKernel(gpu_pso, TURN_ROWS(at), 1, 1, CUBE_T, 1, 1, 0, NULL,
     args, NULL) != CUDA_SUCCESS) {
     err_fail("device launch failed");
   }
 }
 
+static void gpu_sync_htod(u64* H) {
+  gpu_commit(H, ALC_OFF * 8);
+  if (cuMemcpyHtoDAsync(gpu_mem, H, ALC_OFF * 8, NULL) != CUDA_SUCCESS) {
+    err_fail("device upload failed");
+  }
+  u32 h_get = *ring_get(H, 0);
+  u32 h_put = *ring_put(H, 0);
+  u32 n     = h_put - h_get;
+  for (u32 i = 0; i < n; i += 1) {
+    Term t        = *ring_slot(H, 0, h_get + i) & ~RFC_BIT;
+    u32  pos      = gpu_r0_put + i;
+    Term sv       = t | ((u64)ring_lap(pos) << 63);
+    u64  slot_off = (RING_OFF + (u64)(pos & (RING_LEN - 1)) * LANES) * 8;
+    if (cuMemcpyHtoD(gpu_mem + slot_off, &sv, 8) != CUDA_SUCCESS) {
+      err_fail("device upload failed");
+    }
+  }
+  u32 new_put = gpu_r0_put + n;
+  u64 put_off = (RING_OFF + (RING_LEN + 1) * LANES) * 8;
+  if (cuMemcpyHtoD(gpu_mem + put_off, &new_put, 4) != CUDA_SUCCESS) {
+    err_fail("device upload failed");
+  }
+  *ring_get(H, 0) = h_put;
+  u64 bump       = a32_load(a32_at(H, H_BUMP));
+  u64 heap_bytes = (bump << PAGE_BITS) * 8;
+  gpu_commit(H + HEAP_OFF, heap_bytes);
+  if (cuMemcpyHtoDAsync(gpu_mem + HEAP_OFF * 8, H + HEAP_OFF, heap_bytes, NULL)
+    != CUDA_SUCCESS) {
+    err_fail("device upload failed");
+  }
+  for (u32 c = 0; c < NCLS_ALL; c += 1) {
+    Bank* b   = bank_at(H, c);
+    u32   cnt = b->wr > b->rd ? b->wr : b->rd;
+    if (cnt != 0) {
+      u64 nb = (u64)cnt * 8;
+      gpu_commit(H + b->off, nb);
+      if (cuMemcpyHtoDAsync(gpu_mem + b->off * 8, H + b->off, nb, NULL)
+        != CUDA_SUCCESS) {
+        err_fail("device upload failed");
+      }
+    }
+  }
+}
+
+static void gpu_sync_dtoh(u64* H) {
+  gpu_commit(H, ALC_OFF * 8);
+  if (cuMemcpyDtoH(H, gpu_mem, ALC_OFF * 8) != CUDA_SUCCESS) {
+    err_fail("device download failed");
+  }
+  u64 put_off = (RING_OFF + (RING_LEN + 1) * LANES) * 8;
+  if (cuMemcpyDtoH(&gpu_r0_put, gpu_mem + put_off, 4) != CUDA_SUCCESS) {
+    err_fail("device download failed");
+  }
+  u64 bump       = a32_load(a32_at(H, H_BUMP));
+  u64 heap_bytes = (bump << PAGE_BITS) * 8;
+  gpu_commit(H + HEAP_OFF, heap_bytes);
+  if (cuMemcpyDtoH(H + HEAP_OFF, gpu_mem + HEAP_OFF * 8, heap_bytes)
+    != CUDA_SUCCESS) {
+    err_fail("device download failed");
+  }
+  for (u32 c = 0; c < NCLS_ALL; c += 1) {
+    Bank* b   = bank_at(H, c);
+    u32   cnt = b->wr > b->rd ? b->wr : b->rd;
+    if (cnt != 0) {
+      u64 nb = (u64)cnt * 8;
+      gpu_commit(H + b->off, nb);
+      if (cuMemcpyDtoH(H + b->off, gpu_mem + b->off * 8, nb) != CUDA_SUCCESS) {
+        err_fail("device download failed");
+      }
+    }
+  }
+}
+
 // A pass with no frontier returns at once.
 static void gpu_pass(u64* H) {
+  if (!gpu_managed) {
+    gpu_sync_htod(H);
+  }
   if (cuMemcpyHtoD(gpu_front, &H[H_FRONT], 8) != CUDA_SUCCESS) {
     err_fail("device fault");
   }
-  for (u32 n = 1; H[H_FRONT] != 0; n = n < 32 ? 2 * n : 64) {
+  u64 front = H[H_FRONT];
+  for (u32 n = 1; front != 0; n = n < 32 ? 2 * n : 64) {
     for (u32 i = 0; i < n; i += 1) {
       gpu_run();
     }
     if (cuCtxSynchronize() != CUDA_SUCCESS) {
       err_fail("device fault");
     }
+    if (gpu_managed) {
+      front = H[H_FRONT];
+    } else if (cuMemcpyDtoH(&front, gpu_front, 8) != CUDA_SUCCESS) {
+      err_fail("device fault");
+    }
+  }
+  if (!gpu_managed) {
+    gpu_sync_dtoh(H);
+  }
+}
+
+static void gpu_free(void) {
+  if (gpu_lib != NULL) {
+    cuModuleUnload(gpu_lib);
+    gpu_lib = NULL;
+  }
+  if (gpu_mem != 0) {
+    cuMemFree(gpu_mem);
+    gpu_mem = 0;
+  } else if (gpu_managed && CORPUS != NULL) {
+    cuMemFree((CUdeviceptr)(uintptr_t)CORPUS);
+    CORPUS = NULL;
+  }
+  if (gpu_ctx_held) {
+    cuDevicePrimaryCtxRelease(gpu_dev);
+    gpu_ctx_held = false;
   }
 }
 
@@ -5289,6 +5468,7 @@ static void gpu_pass(u64* H) {
 #define gpu_span()  0
 #define gpu_load(b)
 #define gpu_pass(H)
+#define gpu_free()
 
 #endif
 
@@ -5435,7 +5615,7 @@ static u64* corpus_setup(bool gpu, long threads, u64 bytes) {
 OUTLINE Term corpus_eval(u64* H, Term t) {
   Env  e = { H, ALC[0] };
   Term rv[WL_RESW];
-  while ((t = work_loop(e, io_stk, t, !BANGS && pool_size == 1)) != 0) {
+  while ((t = work_loop(e, io_stk, t, !io_gpu && pool_size == 1)) != 0) {
     u64 tl = task_tail(t);
     if ((u32)H[tl + 1] != 0) {
       task_deal(H, t, 0, 0, NULL);
@@ -6062,11 +6242,13 @@ int main(int argc, char** argv) {
       printf(CLI_HELP, argv[0]);
       return 0;
     } else if (!strcmp(a, "--gpu-build")) {
+      int rc = 0;
       if (gpu_probe() == NULL && !gpu_make(gpu_path())) {
         fprintf(stderr, "bend: cannot write %s\n", gpu_path());
-        return 1;
+        rc = 1;
       }
-      return 0;
+      gpu_free();
+      return rc;
     } else if (!strcmp(a, "--threads")) {
       thr = strtol(v, NULL, 10);
       if (thr < 1 || v[strspn(v, "0123456789")] != 0) {
@@ -6094,6 +6276,7 @@ int main(int argc, char** argv) {
   }
   io_loop(corpus_setup(why == NULL, thr, mem));
   io_sync();
+  gpu_free();
   return 0;
 }
 

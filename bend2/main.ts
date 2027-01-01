@@ -831,11 +831,11 @@ async function cli_build(bin: string, file: string): Promise<void> {
       "-L" + path.join(cuda, win ? "lib/x64" : "lib64"),
       "-L" + path.join(cuda, "lib"), ...cpu, "-lcuda", "-lnvrtc",
       ...(win ? (() => {
-        const bin = path.join(cuda, "bin", "x64");
-        const dll = fs.existsSync(bin) ? fs.readdirSync(bin)
-          .filter((n) => /^nvrtc64_\d+_\d+\.dll$/i.test(n)).sort().at(-1) : undefined;
-        if (!dll) return [];
-        return ["-Wl,/DELAYLOAD:" + dll, msvc_lib() ?? "delayimp.lib"];
+        const bins = [path.join(cuda, "bin", "x64"), path.join(cuda, "bin")];
+        const dll = bins.flatMap((b) => fs.existsSync(b) ? fs.readdirSync(b) : [])
+          .filter((n) => /^nvrtc64_\d+_\d+\.dll$/i.test(n)).sort().at(-1);
+        const dl = ["-Wl,/DELAYLOAD:nvcuda.dll", ...(dll ? ["-Wl,/DELAYLOAD:" + dll] : [])];
+        return [...dl, msvc_lib() ?? "delayimp.lib"];
       })() : [])];
   const run_step = async (cmd: string, args: string[]): Promise<unknown> => {
     const run = child.spawn(cmd, args, { stdio: "inherit", detached: !win,
