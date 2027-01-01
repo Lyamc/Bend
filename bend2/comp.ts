@@ -3545,6 +3545,7 @@ static u32         gpu_r0_put;
 static CUstream    gpu_stream;
 static CUgraphExec gpu_graph;
 static u64         gpu_graph_key;
+static CUstream    gpu_stream_get(void);
 #endif
 static bool io_gpu;
 static DEV Term*  io_stk;
@@ -5036,6 +5037,34 @@ static void gpu_note(const char* path) {
 static void gpu_kernel(u32 pass, u32 at);
 
 static void gpu_run(void) {
+#if BEND_CUDA
+  CUstream st = gpu_stream_get();
+  if (gpu_graph != NULL) {
+    if (cuGraphLaunch(gpu_graph, st) != CUDA_SUCCESS) {
+      err_fail("device graph launch failed");
+    }
+    return;
+  }
+  CUgraph cap = 0;
+  if (st != NULL
+    && cuStreamBeginCapture(st, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS) {
+    for (u32 i = 0; i < 5; i += 1) {
+      gpu_kernel((u32[]){ 0, 0, 1, 3, 2 }[i], i);
+    }
+    if (cuStreamEndCapture(st, &cap) == CUDA_SUCCESS && cap != 0
+      && cuGraphInstantiate(&gpu_graph, cap, 0) == CUDA_SUCCESS) {
+      cuGraphDestroy(cap);
+      if (cuGraphLaunch(gpu_graph, st) != CUDA_SUCCESS) {
+        err_fail("device graph launch failed");
+      }
+      return;
+    }
+    if (cap != 0) {
+      cuGraphDestroy(cap);
+    }
+    gpu_graph = NULL;
+  }
+#endif
   for (u32 i = 0; i < 5; i += 1) {
     gpu_kernel((u32[]){ 0, 0, 1, 3, 2 }[i], i);
   }
@@ -5260,6 +5289,20 @@ static void gpu_debug(const char* what, u64 a, u64 b) {
   }
 }
 
+static double gpu_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static CUstream gpu_stream_get(void) {
+  if (gpu_stream == NULL
+    && cuStreamCreate(&gpu_stream, CU_STREAM_DEFAULT) != CUDA_SUCCESS) {
+    gpu_stream = NULL;
+  }
+  return gpu_stream;
+}
+
 static void gpu_lazy_config(void) {
   gpu_lazy  = true;
   gpu_ready = false;
@@ -5408,16 +5451,16 @@ static u64 gpu_span(void) {
     return env;
   }
   u64 min_span = gpu_min_span();
+  u64 def_span = 512ull << 20;
   if (gpu_lazy) {
-    u64 def = 128ull << 20;
-    return def > min_span ? def : min_span;
+    return def_span > min_span ? def_span : min_span;
   }
   size_t span = 0;
   if (!gpu_managed) {
     size_t free_mem = 0;
     if (cuMemGetInfo(&free_mem, &span) == CUDA_SUCCESS && free_mem != 0) {
       u64 budget = (free_mem / 4) * 3;
-      u64 cap = 128ull << 20;
+      u64 cap = def_span;
       if (budget < cap) {
         cap = budget;
       }
@@ -5425,7 +5468,7 @@ static u64 gpu_span(void) {
     }
   }
   cuDeviceTotalMem(&span, gpu_dev);
-  return !gpu_managed && span > (128ull << 20) ? (128ull << 20) : span;
+  return !gpu_managed && span > def_span ? def_span : span;
 }
 
 static void gpu_load_real(u64 bytes) {
@@ -5516,15 +5559,16 @@ static const char* gpu_activate(void) {
 static void gpu_kernel(u32 pass, u32 at) {
   void* mem    = gpu_managed ? (void*)&CORPUS : (void*)&gpu_mem;
   void* args[] = { mem, &pass, &at };
-  if (cuLaunchKernel(gpu_pso, TURN_ROWS(at), 1, 1, CUBE_T, 1, 1, 0, NULL,
-    args, NULL) != CUDA_SUCCESS) {
+  if (cuLaunchKernel(gpu_pso, TURN_ROWS(at), 1, 1, CUBE_T, 1, 1, 0,
+    gpu_stream_get(), args, NULL) != CUDA_SUCCESS) {
     err_fail("device launch failed");
   }
 }
 
 static void gpu_sync_htod(u64* H) {
+  CUstream st = gpu_stream_get();
   gpu_commit(H, ALC_OFF * 8);
-  if (cuMemcpyHtoDAsync(gpu_mem, H, ALC_OFF * 8, NULL) != CUDA_SUCCESS) {
+  if (cuMemcpyHtoDAsync(gpu_mem, H, ALC_OFF * 8, st) != CUDA_SUCCESS) {
     err_fail("device upload failed");
   }
   u32 h_get = *ring_get(H, 0);
@@ -5535,20 +5579,20 @@ static void gpu_sync_htod(u64* H) {
     u32  pos      = gpu_r0_put + i;
     Term sv       = t | ((u64)ring_lap(pos) << 63);
     u64  slot_off = (RING_OFF + (u64)(pos & (RING_LEN - 1)) * LANES) * 8;
-    if (cuMemcpyHtoD(gpu_mem + slot_off, &sv, 8) != CUDA_SUCCESS) {
+    if (cuMemcpyHtoDAsync(gpu_mem + slot_off, &sv, 8, st) != CUDA_SUCCESS) {
       err_fail("device upload failed");
     }
   }
   u32 new_put = gpu_r0_put + n;
   u64 put_off = (RING_OFF + (RING_LEN + 1) * LANES) * 8;
-  if (cuMemcpyHtoD(gpu_mem + put_off, &new_put, 4) != CUDA_SUCCESS) {
+  if (cuMemcpyHtoDAsync(gpu_mem + put_off, &new_put, 4, st) != CUDA_SUCCESS) {
     err_fail("device upload failed");
   }
   *ring_get(H, 0) = h_put;
   u64 bump       = a32_load(a32_at(H, H_BUMP));
   u64 heap_bytes = (bump << PAGE_BITS) * 8;
   gpu_commit(H + HEAP_OFF, heap_bytes);
-  if (cuMemcpyHtoDAsync(gpu_mem + HEAP_OFF * 8, H + HEAP_OFF, heap_bytes, NULL)
+  if (cuMemcpyHtoDAsync(gpu_mem + HEAP_OFF * 8, H + HEAP_OFF, heap_bytes, st)
     != CUDA_SUCCESS) {
     err_fail("device upload failed");
   }
@@ -5558,7 +5602,7 @@ static void gpu_sync_htod(u64* H) {
     if (cnt != 0) {
       u64 nb = (u64)cnt * 8;
       gpu_commit(H + b->off, nb);
-      if (cuMemcpyHtoDAsync(gpu_mem + b->off * 8, H + b->off, nb, NULL)
+      if (cuMemcpyHtoDAsync(gpu_mem + b->off * 8, H + b->off, nb, st)
         != CUDA_SUCCESS) {
         err_fail("device upload failed");
       }
@@ -5567,18 +5611,19 @@ static void gpu_sync_htod(u64* H) {
 }
 
 static void gpu_sync_dtoh(u64* H) {
+  CUstream st = gpu_stream_get();
   gpu_commit(H, ALC_OFF * 8);
-  if (cuMemcpyDtoH(H, gpu_mem, ALC_OFF * 8) != CUDA_SUCCESS) {
+  if (cuMemcpyDtoHAsync(H, gpu_mem, ALC_OFF * 8, st) != CUDA_SUCCESS) {
     err_fail("device download failed");
   }
   u64 put_off = (RING_OFF + (RING_LEN + 1) * LANES) * 8;
-  if (cuMemcpyDtoH(&gpu_r0_put, gpu_mem + put_off, 4) != CUDA_SUCCESS) {
+  if (cuMemcpyDtoHAsync(&gpu_r0_put, gpu_mem + put_off, 4, st) != CUDA_SUCCESS) {
     err_fail("device download failed");
   }
   u64 bump       = a32_load(a32_at(H, H_BUMP));
   u64 heap_bytes = (bump << PAGE_BITS) * 8;
   gpu_commit(H + HEAP_OFF, heap_bytes);
-  if (cuMemcpyDtoH(H + HEAP_OFF, gpu_mem + HEAP_OFF * 8, heap_bytes)
+  if (cuMemcpyDtoHAsync(H + HEAP_OFF, gpu_mem + HEAP_OFF * 8, heap_bytes, st)
     != CUDA_SUCCESS) {
     err_fail("device download failed");
   }
@@ -5588,10 +5633,14 @@ static void gpu_sync_dtoh(u64* H) {
     if (cnt != 0) {
       u64 nb = (u64)cnt * 8;
       gpu_commit(H + b->off, nb);
-      if (cuMemcpyDtoH(H + b->off, gpu_mem + b->off * 8, nb) != CUDA_SUCCESS) {
+      if (cuMemcpyDtoHAsync(H + b->off, gpu_mem + b->off * 8, nb, st)
+        != CUDA_SUCCESS) {
         err_fail("device download failed");
       }
     }
+  }
+  if (cuStreamSynchronize(st) != CUDA_SUCCESS) {
+    err_fail("device download sync failed");
   }
 }
 
@@ -5601,28 +5650,44 @@ static void gpu_pass(u64* H) {
   if (gwhy != NULL) {
     err_fail(gwhy);
   }
+  CUstream st = gpu_stream_get();
+  double t0 = gpu_now_ms();
   if (!gpu_managed) {
     gpu_sync_htod(H);
   }
-  if (cuMemcpyHtoD(gpu_front, &H[H_FRONT], 8) != CUDA_SUCCESS) {
+  double t1 = gpu_now_ms();
+  if (cuMemcpyHtoDAsync(gpu_front, &H[H_FRONT], 8, st) != CUDA_SUCCESS) {
     err_fail("device fault");
   }
   u64 front = H[H_FRONT];
+  double launch_ms = 0.0;
   for (u32 n = 1; front != 0; n = n < 32 ? 2 * n : 64) {
+    double a = gpu_now_ms();
     for (u32 i = 0; i < n; i += 1) {
       gpu_run();
     }
-    if (cuCtxSynchronize() != CUDA_SUCCESS) {
+    if (cuStreamSynchronize(st) != CUDA_SUCCESS) {
       err_fail("device fault");
     }
+    launch_ms += gpu_now_ms() - a;
     if (gpu_managed) {
       front = H[H_FRONT];
-    } else if (cuMemcpyDtoH(&front, gpu_front, 8) != CUDA_SUCCESS) {
-      err_fail("device fault");
+    } else {
+      if (cuMemcpyDtoHAsync(&front, gpu_front, 8, st) != CUDA_SUCCESS
+        || cuStreamSynchronize(st) != CUDA_SUCCESS) {
+        err_fail("device fault");
+      }
     }
   }
+  double t2 = gpu_now_ms();
   if (!gpu_managed) {
     gpu_sync_dtoh(H);
+  }
+  double t3 = gpu_now_ms();
+  if (getenv("BEND_GPU_DEBUG") != NULL) {
+    fprintf(stderr,
+      "[gpu] pass htod=%.3f launch_sync=%.3f rounds=%.3f dtoh=%.3f total=%.3f\n",
+      t1 - t0, launch_ms, t2 - t1, t3 - t2, t3 - t0);
   }
 }
 
