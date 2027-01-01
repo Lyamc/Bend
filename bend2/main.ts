@@ -44,12 +44,16 @@ let build_target = "";
 // clang otherwise (see cc_choice).
 let build_cc = "";
 
+// --no-gpu / --cpu: emit a CPU-only binary even when ! and a GPU SDK exist.
+let build_no_gpu = false;
+
 // the commands, one row each: [usage, what it does]; bend guide stays last
 const USAGE = [
   ["bend <file.bend> [args]", "check the file, then run main with args"],
   ["bend <file.bend> -o <out>", "build a binary, or C, JS, .mjs or BendTT by extension"],
   ["bend <file.bend> --target android -o <out>", "cross-build for an Android phone (also android-x86_64, android-arm)"],
   ["bend <file.bend> --cc <compiler> -o <out>", "build with ftlc, clang, or a compiler path (else $BEND_CC, else FTLC if installed)"],
+  ["bend <file.bend> --no-gpu -o <out>", "build a CPU-only binary with no embedded GPU code (alias: --cpu)"],
   ["bend <file.bend> --check-only", "check the file and its imports; run nothing"],
   ["bend <file.bend> --verdict", "check it, then recheck it with the proven kernel"],
   ["bend <file.bend> --publish [<name>@<version>]", "publish the file and its imports; a name needs login"],
@@ -291,6 +295,8 @@ async function cli_file(args: string[]): Promise<void> {
       if (build_cc === "") {
         cli_fail("--cc needs a compiler: ftlc, clang, or a path");
       }
+    } else if (a === "--no-gpu" || a === "--cpu") {
+      build_no_gpu = true;
     } else if (a === "--") {
       argv.push(...args.splice(i + 1));
     } else if (a.startsWith("-")) {
@@ -763,6 +769,81 @@ function android_cc(): string {
 // android-x86_64 or android-arm, the NDK's clang at API 28, and no X11, ALSA
 // or GPU lane (a ! runs on the phone's cores).
 // The GPU program's build runs without the user's $BENDRTS.
+// cuda_ptx_compile precompiles Bend's device code into portable PTX via
+// libnvrtc at build time so GPU executables embed only ~300 KiB of PTX
+// (never the full C source) and need only libcuda / nvcuda.dll at runtime.
+async function cuda_ptx_compile(cuda: string, cSrc: string, ptxFile: string): Promise<boolean> {
+  const win = process.platform === "win32";
+  let dll = "";
+  let dllDir = "";
+  if (win) {
+    const bins = [path.join(cuda, "bin", "x64"), path.join(cuda, "bin")];
+    for (const b of bins) {
+      if (!fs.existsSync(b)) continue;
+      const hit = fs.readdirSync(b)
+        .filter((n) => /^nvrtc64_\d+_\d+\.dll$/i.test(n)).sort().at(-1);
+      if (hit) { dll = path.join(b, hit); dllDir = b; break; }
+    }
+  } else {
+    const dirs = [path.join(cuda, "lib64"), path.join(cuda, "lib")];
+    for (const d of dirs) {
+      const p = path.join(d, "libnvrtc.so");
+      if (fs.existsSync(p)) { dll = p; dllDir = d; break; }
+    }
+  }
+  if (dll === "") return false;
+  if (win && dllDir !== "") {
+    const cur = process.env.PATH ?? "";
+    if (!cur.toLowerCase().includes(dllDir.toLowerCase())) {
+      process.env.PATH = dllDir + ";" + cur;
+    }
+  }
+  try {
+    const { dlopen: ffi_dlopen, FFIType, ptr: ffi_ptr } = await import("bun:ffi");
+    const lib = ffi_dlopen(dll, {
+      nvrtcCreateProgram: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+      nvrtcCompileProgram: { args: [FFIType.ptr, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+      nvrtcGetProgramLogSize: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+      nvrtcGetProgramLog: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+      nvrtcGetPTXSize: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+      nvrtcGetPTX: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+      nvrtcDestroyProgram: { args: [FFIType.ptr], returns: FFIType.i32 },
+    });
+    const prog = new BigUint64Array(1);
+    const srcBuf = Buffer.from(cSrc + "\0");
+    const nameBuf = Buffer.from("bend.cu\0");
+    if (lib.symbols.nvrtcCreateProgram(ffi_ptr(prog), ffi_ptr(srcBuf), ffi_ptr(nameBuf), 0, null, null) !== 0) {
+      return false;
+    }
+    const arch = process.env.BEND_CUDA_ARCH || "compute_75";
+    const optBufs = [`--gpu-architecture=${arch}`, "--fmad=false", "-default-device"]
+      .map((s) => Buffer.from(s + "\0"));
+    const optPtrs = new BigUint64Array(optBufs.map((b) => BigInt(ffi_ptr(b))));
+    const rc = lib.symbols.nvrtcCompileProgram(Number(prog[0]), optBufs.length, ffi_ptr(optPtrs));
+    if (rc !== 0) {
+      const lsz = new BigUint64Array(1);
+      lib.symbols.nvrtcGetProgramLogSize(Number(prog[0]), ffi_ptr(lsz));
+      if (lsz[0] > 0n) {
+        const lbuf = Buffer.alloc(Number(lsz[0]));
+        lib.symbols.nvrtcGetProgramLog(Number(prog[0]), ffi_ptr(lbuf));
+        cli_say(2, lbuf.toString("utf8").replace(/\0+$/, "") + "\n");
+      }
+      lib.symbols.nvrtcDestroyProgram(ffi_ptr(prog));
+      return false;
+    }
+    const psz = new BigUint64Array(1);
+    lib.symbols.nvrtcGetPTXSize(Number(prog[0]), ffi_ptr(psz));
+    const pbuf = Buffer.alloc(Number(psz[0]));
+    lib.symbols.nvrtcGetPTX(Number(prog[0]), ffi_ptr(pbuf));
+    lib.symbols.nvrtcDestroyProgram(ffi_ptr(prog));
+    const trim = pbuf.length > 0 && pbuf[pbuf.length - 1] === 0 ? pbuf.subarray(0, pbuf.length - 1) : pbuf;
+    fs.writeFileSync(ptxFile, trim);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function cli_build(bin: string, file: string): Promise<void> {
   const c     = fs.readFileSync(file, "utf8");
   const mac   = process.platform === "darwin";
@@ -781,13 +862,13 @@ async function cli_build(bin: string, file: string): Promise<void> {
   // window.c and audio.c; a program that needs X11 or ALSA fails in the NDK's
   // headers instead of here, since the source text carries every platform's
   // branch.
-  const cuda  = [process.env.CUDA_HOME, process.env.CUDA_PATH,
+  const cuda  = build_no_gpu ? "" : [process.env.CUDA_HOME, process.env.CUDA_PATH,
     "/usr/local/cuda", "/opt/cuda"]
-    .find(d => d && fs.existsSync(path.join(d, "include", "nvrtc.h"))) ?? "";
+    .find(d => d && fs.existsSync(path.join(d, "include", "cuda.h"))) ?? "";
   const uses  = !/^#define BANGS\s+0$/m.test(c);
-  const bangs = !droid && uses && (mac || cuda !== "");
-  if (uses && !bangs && !droid) {
-    cli_say(2, "bend: no CUDA toolkit (include/nvrtc.h under $CUDA_HOME,"
+  const bangs = !build_no_gpu && !droid && uses && (mac || cuda !== "");
+  if (uses && !bangs && !droid && !build_no_gpu) {
+    cli_say(2, "bend: no CUDA toolkit (include/cuda.h under $CUDA_HOME,"
       + " $CUDA_PATH, /usr/local/cuda or /opt/cuda), so ! runs on the CPU\n");
   }
   if (uses && droid) {
@@ -816,9 +897,12 @@ async function cli_build(bin: string, file: string): Promise<void> {
     ...(c.includes("#include <android/native_window.h>") ? ["-landroid"] : []),
   ] : [];
   const out   = win && !droid && !/\.[A-Za-z0-9]+$/.test(bin) ? bin + ".exe" : bin;
+  const gc    = win && !droid ? ["-ffunction-sections", "-fdata-sections", "-Wl,/OPT:REF,/OPT:ICF"]
+    : mac ? ["-Wl,-dead_strip"]
+    : ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"];
   const cpu = [...objc,
     ...(droid ? ["--target=" + triple + "28"] : win && !use_ftlc ? win_msvc_flags(cc) : []),
-    "-std=c11", ...(droid ? ["-O1"] : ["-O3"]), file,
+    "-std=c11", ...(droid ? ["-O1"] : ["-O3"]), ...gc, file,
     // The host work loop is one huge function. Windows reserves 256 MiB.
     // Android -O3 spins in smb_close after a good first range, so the
     // phone build stays at -O1. The stack reservation stays; it was not
@@ -826,13 +910,17 @@ async function cli_build(bin: string, file: string): Promise<void> {
     ...(win && !droid ? ["-Wl,/STACK:268435456"]
       : droid ? ["-Wl,-z,stack-size=268435456", "-lm"] : ["-lpthread", "-lm"]),
     ...libs, ...droidLibs, "-o", path.resolve(out)];
+  const ptxPath = bangs && !mac ? file + ".ptx" : "";
+  const hasPtx  = ptxPath !== "" && await cuda_ptx_compile(cuda, c, ptxPath);
   const gpu = mac ? ["-DBEND_METAL=1", ...cpu]
-    : ["-DBEND_CUDA=1", "-I" + path.join(cuda, "include"),
+    : ["-DBEND_CUDA=1",
+      ...(hasPtx ? ["-I" + path.dirname(ptxPath), "-DBEND_PTX_FILE=\"" + path.basename(ptxPath) + "\""] : []),
+      "-I" + path.join(cuda, "include"),
       "-L" + path.join(cuda, win ? "lib/x64" : "lib64"),
-      "-L" + path.join(cuda, "lib"), ...cpu, "-lcuda", "-lnvrtc",
+      "-L" + path.join(cuda, "lib"), ...cpu, "-lcuda", ...(hasPtx ? [] : ["-lnvrtc"]),
       ...(win ? (() => {
         const bins = [path.join(cuda, "bin", "x64"), path.join(cuda, "bin")];
-        const dll = bins.flatMap((b) => fs.existsSync(b) ? fs.readdirSync(b) : [])
+        const dll = hasPtx ? undefined : bins.flatMap((b) => fs.existsSync(b) ? fs.readdirSync(b) : [])
           .filter((n) => /^nvrtc64_\d+_\d+\.dll$/i.test(n)).sort().at(-1);
         const dl = ["-Wl,/DELAYLOAD:nvcuda.dll", ...(dll ? ["-Wl,/DELAYLOAD:" + dll] : [])];
         return [...dl, msvc_lib() ?? "delayimp.lib"];

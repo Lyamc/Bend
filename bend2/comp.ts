@@ -2887,7 +2887,7 @@ export function compile_book(book: Bend.Book): string {
   const tundefs = ws.map((r) => `#undef ${r}`).join("\n");
   const raw = c_ids(runtime_c("\0", "\0", "\0", "\0", "\0", "\0")).split("\0");
   const c0 = String.raw({ raw }, tabs, img, tdefs, text, tundefs, reqs);
-  const c = c0.replace("__BEND_GPU_HASH__", `0x${Bun.hash.wyhash(c0, 0n).toString(16)}ull`);
+  const c = c0.replaceAll("__BEND_GPU_HASH__", `0x${Bun.hash.wyhash(c0, 0n).toString(16)}ull`);
   // keep nothing memoized: clang may run next while this process waits
   FL = file_new(book, false);
   return c;
@@ -3259,7 +3259,9 @@ ${WINPOSIX}
 #include <Foundation/Foundation.h>
 #elif BEND_CUDA
 #include <cuda.h>
+#ifndef BEND_PTX_FILE
 #include <nvrtc.h>
+#endif
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
@@ -3510,10 +3512,15 @@ static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  pool_wake = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t  pool_join = PTHREAD_COND_INITIALIZER;
 
-#if BEND_METAL || BEND_CUDA
+#if BEND_METAL || (BEND_CUDA && !defined(BEND_PTX_FILE))
 #pragma clang diagnostic ignored "-Wc23-extensions"
 static const char BEND_SRC[] = {
 #embed __FILE__
+, 0 };
+#elif BEND_CUDA && defined(BEND_PTX_FILE)
+#pragma clang diagnostic ignored "-Wc23-extensions"
+static const char BEND_PTX[] = {
+#embed BEND_PTX_FILE
 , 0 };
 #endif
 
@@ -3531,7 +3538,13 @@ static CUdeviceptr gpu_front;
 static CUdeviceptr gpu_mem;
 static bool        gpu_managed;
 static bool        gpu_ctx_held;
+static bool        gpu_lazy;
+static bool        gpu_ready;
+static u64         gpu_bytes;
 static u32         gpu_r0_put;
+static CUstream    gpu_stream;
+static CUgraphExec gpu_graph;
+static u64         gpu_graph_key;
 #endif
 static bool io_gpu;
 static DEV Term*  io_stk;
@@ -3606,6 +3619,10 @@ INLINE TG atomic_uint* A32(TG u32* p) {
 #ifdef BEND_RTC
 
 __device__ u64 dev_front;
+__constant__ u32 dev_cube_log;
+#ifndef CUBE_LOG
+#define CUBE_LOG dev_cube_log
+#endif
 #define A32(p) (p)
 #define atomic_load_explicit(p, o)     (*(volatile u32*)(p))
 #define atomic_store_explicit(p, v, o) (*(volatile u32*)(p) = (v))
@@ -4308,7 +4325,7 @@ INLINE Term blk_new(Env e, bool arr, u64 d, u32 lgs, u32 n, THR Term* v) {
 #define ring_held(H, r)    (ring_put(H, r) + 1)
 
 INLINE u32 ring_lap(u32 pos) {
-  return ~(u32)(pos / RING_LEN) & 1;
+  return ~(u32)(pos >> (17 - CUBE_LOG)) & 1;
 }
 
 INLINE void ring_push(DEV u64* H, u32 r, Term tsk) {
@@ -5153,6 +5170,8 @@ static void gpu_pass(u64* H) {
 }
 
 #define gpu_free()
+#define gpu_activate() NULL
+#define gpu_debug(w, a, b)
 
 #elif BEND_CUDA
 
@@ -5164,7 +5183,7 @@ static u64 gpu_hash(void) {
   if ((result = fn(__VA_ARGS__)) != CUDA_SUCCESS) { why = #fn; goto fail; } \
 } while (0)
 
-static const char* gpu_probe(void) {
+static const char* gpu_probe_common(bool lazy_ctx) {
   static char error[192];
   const char* why;
   CUresult result;
@@ -5173,13 +5192,19 @@ static const char* gpu_probe(void) {
   setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1", 0);
   GPU_CHECK(cuInit, 0);
   GPU_CHECK(cuDeviceGet, &gpu_dev, 0);
-  GPU_CHECK(cuDeviceGetAttribute, &managed,
-    CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS, gpu_dev);
-  gpu_managed = managed != 0;
-  int l2 = 1 << 23;
-  cuDeviceGetAttribute(&l2, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, gpu_dev);
-  int units = l2 >> 16;
-  CUBE_LOG  = 31 - clz(units < 16 ? 16 : units > 128 ? 128 : units);
+  if (!lazy_ctx) {
+    GPU_CHECK(cuDeviceGetAttribute, &managed,
+      CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS, gpu_dev);
+    gpu_managed = managed != 0;
+    int l2 = 1 << 23;
+    cuDeviceGetAttribute(&l2, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, gpu_dev);
+    int units = l2 >> 16;
+    CUBE_LOG  = 31 - clz(units < 16 ? 16 : units > 128 ? 128 : units);
+  } else {
+    // The lazy Windows path always uses the dedicated host/device copy
+    // path; its corpus layout has already been chosen using CUBE_LOG.
+    gpu_managed = false;
+  }
   GPU_CHECK(cuDevicePrimaryCtxRetain, &ctx, gpu_dev);
   result = cuCtxSetCurrent(ctx);
   if (result != CUDA_SUCCESS) {
@@ -5198,7 +5223,64 @@ fail:;
   return error;
 }
 
+static const char* gpu_probe(void) {
+  return gpu_probe_common(false);
+}
+
 #undef GPU_CHECK
+
+static u64 gpu_env_mem(void) {
+  const char* e = getenv("BEND_GPU_MEM");
+  if (e == NULL || *e == 0) {
+    return 0;
+  }
+  char* end = NULL;
+  double n = strtod(e, &end);
+  double mul = 1.0;
+  if (end != NULL && !strcmp(end, "MB")) {
+    mul = 1 << 20;
+  } else if (end != NULL && !strcmp(end, "GB")) {
+    mul = 1 << 30;
+  } else if (end != NULL && *end != 0) {
+    return 0;
+  }
+  double b = n * mul;
+  return b >= 16384.0 && b < 0x1p64 ? (u64)b : 0;
+}
+
+static u64 gpu_min_span(void) {
+  u64 need = (HEAP_OFF + CUBE * 140ull) * 8ull;
+  return (need + 16383ull) & ~16383ull;
+}
+
+static void gpu_debug(const char* what, u64 a, u64 b) {
+  if (getenv("BEND_GPU_DEBUG") != NULL) {
+    fprintf(stderr, "[gpu] %s %llu %llu\n", what,
+      (unsigned long long)a, (unsigned long long)b);
+  }
+}
+
+static void gpu_lazy_config(void) {
+  gpu_lazy  = true;
+  gpu_ready = false;
+  gpu_managed = false;
+  CUBE_LOG  = 5;
+  FILE* f = fopen(gpu_path(), "rb");
+  if (f == NULL) {
+    return;
+  }
+  u64 key = 0;
+  size_t got = fread(&key, 8, 1, f);
+  fclose(f);
+  if (got != 1) {
+    return;
+  }
+  u64 log = (key ^ (u64)__BEND_GPU_HASH__) * 14886173955864302971ull;
+  if (log <= 7) {
+    CUBE_LOG = (u32)log;
+  }
+  gpu_debug("lazy_config", CUBE_LOG, gpu_bytes);
+}
 
 static void gpu_commit(void* p, u64 bytes) {
 #ifdef _WIN32
@@ -5212,12 +5294,19 @@ static void gpu_commit(void* p, u64 bytes) {
 }
 
 static u64* gpu_map(u64 bytes) {
+  if (gpu_lazy) {
+    u64* h = pool_mmap(bytes);
+    gpu_bytes = bytes;
+    gpu_r0_put = 0;
+    return h;
+  }
   if (!gpu_managed) {
     u64* h = pool_mmap(bytes);
     if (cuMemAlloc(&gpu_mem, bytes) != CUDA_SUCCESS
       || cuMemsetD8Async(gpu_mem, 0, STAK_OFF * 8, NULL) != CUDA_SUCCESS) {
       err_fail("corpus reservation failed");
     }
+    gpu_bytes = bytes;
     gpu_r0_put = 0;
     return h;
   }
@@ -5236,6 +5325,39 @@ static u64* gpu_map(u64 bytes) {
   return (u64*)(uintptr_t)p;
 }
 
+#ifdef BEND_PTX_FILE
+static bool gpu_make(const char* path) {
+  CUlinkState  link = NULL;
+  void*        bin  = NULL;
+  size_t       len  = 0;
+  char         elog[2048] = {0};
+  CUjit_option opts[2] = { CU_JIT_ERROR_LOG_BUFFER,
+    CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES };
+  void*        vals[2] = { elog, (void*)(uintptr_t)sizeof(elog) };
+  if (cuLinkCreate(2, opts, vals, &link) != CUDA_SUCCESS
+    || cuLinkAddData(link, CU_JIT_INPUT_PTX, (void*)BEND_PTX,
+         sizeof(BEND_PTX) - 1, "bend.ptx", 0, NULL, NULL) != CUDA_SUCCESS
+    || cuLinkComplete(link, &bin, &len) != CUDA_SUCCESS) {
+    if (elog[0] != 0) {
+      fprintf(stderr, "%s\n", elog);
+    }
+    if (link != NULL) {
+      cuLinkDestroy(link);
+    }
+    err_fail("cannot compile the CUDA library");
+  }
+  u64   key = gpu_hash();
+  FILE* out = fopen(path, "wb");
+  bool  ok  = out != NULL && fwrite(&key, 8, 1, out) == 1
+    && fwrite(bin, 1, len, out) == len && fclose(out) == 0;
+  if (cuModuleLoadData(&gpu_lib, bin) != CUDA_SUCCESS) {
+    cuLinkDestroy(link);
+    err_fail("cannot load the CUDA library");
+  }
+  cuLinkDestroy(link);
+  return ok;
+}
+#else
 static bool gpu_make(const char* path) {
   int cc[2] = {0, 0};
   cuDeviceGetAttribute(cc,
@@ -5278,21 +5400,35 @@ static bool gpu_make(const char* path) {
   free(bin);
   return ok;
 }
+#endif
 
 static u64 gpu_span(void) {
+  u64 env = gpu_env_mem();
+  if (env != 0) {
+    return env;
+  }
+  u64 min_span = gpu_min_span();
+  if (gpu_lazy) {
+    u64 def = 128ull << 20;
+    return def > min_span ? def : min_span;
+  }
   size_t span = 0;
   if (!gpu_managed) {
     size_t free_mem = 0;
     if (cuMemGetInfo(&free_mem, &span) == CUDA_SUCCESS && free_mem != 0) {
       u64 budget = (free_mem / 4) * 3;
-      return budget < (512ull << 20) ? budget : (512ull << 20);
+      u64 cap = 128ull << 20;
+      if (budget < cap) {
+        cap = budget;
+      }
+      return cap > min_span ? cap : min_span;
     }
   }
   cuDeviceTotalMem(&span, gpu_dev);
-  return !gpu_managed && span > (512ull << 20) ? (512ull << 20) : span;
+  return !gpu_managed && span > (128ull << 20) ? (128ull << 20) : span;
 }
 
-static void gpu_load(u64 bytes) {
+static void gpu_load_real(u64 bytes) {
   (void)bytes;
   const char* path = gpu_path();
   int         fd   = open(path, O_RDONLY
@@ -5324,6 +5460,11 @@ static void gpu_load(u64 bytes) {
     != CUDA_SUCCESS) {
     err_fail("cannot load the GPU program");
   }
+  CUdeviceptr dev_cl = 0;
+  if (cuModuleGetGlobal(&dev_cl, NULL, gpu_lib, "dev_cube_log") == CUDA_SUCCESS
+    && cuMemcpyHtoD(dev_cl, &CUBE_LOG, 4) != CUDA_SUCCESS) {
+    err_fail("cannot configure the GPU program");
+  }
   if (!gpu_managed && STAT_LEN != 0) {
     u64 nbytes = (u64)STAT_LEN * sizeof(u64);
     gpu_commit(CORPUS + STAT_OFF, nbytes);
@@ -5332,6 +5473,44 @@ static void gpu_load(u64 bytes) {
       err_fail("device static upload failed");
     }
   }
+}
+
+static void gpu_load(u64 bytes) {
+  gpu_bytes = bytes;
+  if (gpu_lazy) {
+    return;
+  }
+  gpu_load_real(bytes);
+}
+
+static void gpu_free(void);
+
+static const char* gpu_activate(void) {
+  gpu_debug("activate", gpu_ready, gpu_lazy);
+  if (gpu_ready) {
+    return NULL;
+  }
+  if (!gpu_lazy) {
+    gpu_ready = true;
+    return NULL;
+  }
+  const char* why = gpu_probe_common(true);
+  if (why != NULL) {
+    return why;
+  }
+  if (gpu_bytes == 0) {
+    gpu_free();
+    return "no GPU memory span";
+  }
+  if (cuMemAlloc(&gpu_mem, gpu_bytes) != CUDA_SUCCESS
+    || cuMemsetD8Async(gpu_mem, 0, STAK_OFF * 8, NULL) != CUDA_SUCCESS) {
+    gpu_free();
+    return "corpus reservation failed";
+  }
+  gpu_r0_put = 0;
+  gpu_load_real(gpu_bytes);
+  gpu_ready = true;
+  return NULL;
 }
 
 static void gpu_kernel(u32 pass, u32 at) {
@@ -5418,6 +5597,10 @@ static void gpu_sync_dtoh(u64* H) {
 
 // A pass with no frontier returns at once.
 static void gpu_pass(u64* H) {
+  const char* gwhy = gpu_activate();
+  if (gwhy != NULL) {
+    err_fail(gwhy);
+  }
   if (!gpu_managed) {
     gpu_sync_htod(H);
   }
@@ -5444,6 +5627,15 @@ static void gpu_pass(u64* H) {
 }
 
 static void gpu_free(void) {
+  if (gpu_graph != NULL) {
+    cuGraphExecDestroy(gpu_graph);
+    gpu_graph = NULL;
+    gpu_graph_key = 0;
+  }
+  if (gpu_stream != NULL) {
+    cuStreamDestroy(gpu_stream);
+    gpu_stream = NULL;
+  }
   if (gpu_lib != NULL) {
     cuModuleUnload(gpu_lib);
     gpu_lib = NULL;
@@ -5459,6 +5651,10 @@ static void gpu_free(void) {
     cuDevicePrimaryCtxRelease(gpu_dev);
     gpu_ctx_held = false;
   }
+  gpu_ready = false;
+  gpu_lazy = false;
+  gpu_bytes = 0;
+  gpu_r0_put = 0;
 }
 
 #else
@@ -5469,6 +5665,8 @@ static void gpu_free(void) {
 #define gpu_load(b)
 #define gpu_pass(H)
 #define gpu_free()
+#define gpu_activate() NULL
+#define gpu_debug(w, a, b)
 
 #endif
 
@@ -5600,6 +5798,7 @@ static u64* corpus_setup(bool gpu, long threads, u64 bytes) {
   KEEP_WORDS = gpu ? CHUNK : CAP_WORDS;
   u64 size   = (!gpu ? 1ull << 33 : bytes != 0 ? bytes : gpu_span())
     & ~16383ull;
+  gpu_debug("corpus_setup", gpu, size);
   CORPUS     = gpu ? gpu_map(size) : corpus_map(size);
   u64* H     = CORPUS;
   corpus_lay(H, size);
@@ -5624,6 +5823,11 @@ OUTLINE Term corpus_eval(u64* H, Term t) {
       break;
     }
     if (io_gpu && FID_T[term_aux(t)].bangs) {
+      const char* gwhy = gpu_activate();
+      if (gwhy != NULL) {
+        io_gpu = false;
+        continue;
+      }
       Term cont = H[tl];
       u32  idx  = (u32)(H[tl + 1] >> 32) & 0xFFFF;
       H[tl]     = TERM_HOLE;
@@ -6270,11 +6474,21 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  const char* why = gpu != 0 && BANGS != 0 ? gpu_probe() : "";
+  bool lazy_gpu = false;
+#if BEND_CUDA
+#if defined(_WIN32)
+  if (gpu == -1 && BANGS != 0) {
+    gpu_lazy_config();
+    lazy_gpu = true;
+  }
+#endif
+#endif
+  const char* why = lazy_gpu ? ""
+    : gpu != 0 && BANGS != 0 ? gpu_probe() : "";
   if (gpu == 1 && BANGS != 0 && why != NULL) {
     err_fail(why);
   }
-  io_loop(corpus_setup(why == NULL, thr, mem));
+  io_loop(corpus_setup(lazy_gpu ? true : why == NULL, thr, mem));
   io_sync();
   gpu_free();
   return 0;
