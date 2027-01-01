@@ -1,14 +1,13 @@
-// ftlc_win32.c: Dynamic Win32 / Winsock2 / BCrypt / UCRT ABI bridge for FTLC 0.5.4 (x64 Windows).
+// ftlc_win32.c: Dynamic Win32 / Winsock2 / BCrypt / UCRT shim for FTLC 0.5.8+ (x64 Windows).
 //
-// FTLC on Windows x64 compiles C with System V AMD64 ABI (rdi/rsi/rdx/rcx/r8/r9),
-// 8-byte long, 4-byte UTF-32 wchar_t, and indirect-call indices for C function pointers.
-// This bridge:
-//   1. Locates kernel32.dll via PEB->Ldr->InLoadOrderModuleList and resolves LoadLibraryA / GetProcAddress.
-//   2. Loads user32, gdi32, ws2_32, bcrypt, imm32, ucrtbase (or msvcrt) dynamically.
-//   3. Translates SysV -> MS x64 calls via a 14-arg inline-asm trampoline (16-byte stack aligned + 32-byte shadow space).
-//   4. Translates MS x64 -> SysV callbacks (WNDPROC, LPTHREAD_START_ROUTINE, PVECTORED_EXCEPTION_HANDLER)
-//      via VirtualAlloc RWX thunks that preserve rdi, rsi, and xmm6..xmm15.
-//   5. Translates UTF-32 wchar_t <-> UTF-16 at W-variant Win32 boundaries.
+// FTLC on Windows x64 compiles C with System V AMD64 ABI, 8-byte long, 4-byte UTF-32 wchar_t,
+// and ships POSIX headers rather than the Windows SDK. Since FTLC 0.5.8, <dlfcn.h> (dlopen/dlsym)
+// and __builtin_ftl_callback bridge SysV <-> MS x64 calls and callbacks natively.
+// This shim:
+//   1. Lazily loads kernel32, user32/gdi32/imm32, ws2_32, bcrypt, and ucrtbase (or msvcrt) via dlopen/dlsym.
+//   2. Wraps Win32 callbacks (WNDPROC, LPTHREAD_START_ROUTINE, PVECTORED_EXCEPTION_HANDLER) with __builtin_ftl_callback.
+//   3. Translates UTF-32 wchar_t <-> UTF-16 at W-variant Win32 boundaries.
+//   4. Translates Linux-numbered O_* flags and UCRT errno <-> FTLC errno.
 
 #include <stdint.h>
 #include <stddef.h>
@@ -17,6 +16,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dlfcn.h>
 
 #include "winsock2.h"
 #include "ws2tcpip.h"
@@ -27,386 +27,312 @@
 #include "process.h"
 #include "sys/stat.h"
 
-// ---------------------------------------------------------------------------
-// 1. PEB walker & PE export parser (kernel32 bootstrap)
-// ---------------------------------------------------------------------------
-typedef struct { uint16_t Length; uint16_t MaximumLength; uint16_t *Buffer; } FTLC_UNICODE_STRING;
-typedef struct FTLC_LIST_ENTRY { struct FTLC_LIST_ENTRY *Flink; struct FTLC_LIST_ENTRY *Blink; } FTLC_LIST_ENTRY;
+// Win64 WNDCLASSW layout with UTF-16 string pointers and raw callback pointer.
 typedef struct {
-    FTLC_LIST_ENTRY InLoadOrderLinks;
-    FTLC_LIST_ENTRY InMemoryOrderLinks;
-    FTLC_LIST_ENTRY InInitializationOrderLinks;
-    void *DllBase;
-    void *EntryPoint;
-    uint32_t SizeOfImage;
-    FTLC_UNICODE_STRING FullDllName;
-    FTLC_UNICODE_STRING BaseDllName;
-} FTLC_LDR_ENTRY;
-
-static int eq_ascii_u16_ci(const char *a, const uint16_t *w, uint16_t bytes) {
-    size_t n = strlen(a);
-    if (bytes != n * 2) return 0;
-    for (size_t i = 0; i < n; i++) {
-        uint16_t c = w[i];
-        if (c >= 'A' && c <= 'Z') c += 32;
-        char ca = a[i];
-        if (ca >= 'A' && ca <= 'Z') ca += 32;
-        if (c != (uint16_t)(unsigned char)ca) return 0;
-    }
-    return 1;
-}
-
-static void *find_module_base(const char *name) {
-    uint8_t *peb = 0;
-    __asm__ volatile("movq %%gs:0x60, %0" : "=r"(peb));
-    if (!peb) return 0;
-    uint8_t *ldr = *(uint8_t **)(peb + 0x18);
-    FTLC_LIST_ENTRY *head = (FTLC_LIST_ENTRY *)(ldr + 0x10);
-    for (FTLC_LIST_ENTRY *cur = head->Flink; cur && cur != head; cur = cur->Flink) {
-        FTLC_LDR_ENTRY *ent = (FTLC_LDR_ENTRY *)cur;
-        if (ent->BaseDllName.Buffer && eq_ascii_u16_ci(name, ent->BaseDllName.Buffer, ent->BaseDllName.Length)) {
-            return ent->DllBase;
-        }
-    }
-    return 0;
-}
-
-static void *find_export_raw(void *base, const char *name) {
-    uint8_t *b = (uint8_t *)base;
-    uint32_t e_lfanew = *(uint32_t *)(b + 0x3c);
-    uint8_t *nt = b + e_lfanew;
-    uint32_t exp_rva = *(uint32_t *)(nt + 0x88);
-    if (!exp_rva) return 0;
-    uint8_t *exp = b + exp_rva;
-    uint32_t num_names = *(uint32_t *)(exp + 0x18);
-    uint32_t *funcs = (uint32_t *)(b + *(uint32_t *)(exp + 0x1c));
-    uint32_t *names = (uint32_t *)(b + *(uint32_t *)(exp + 0x20));
-    uint16_t *ords  = (uint16_t *)(b + *(uint32_t *)(exp + 0x24));
-    for (uint32_t i = 0; i < num_names; i++) {
-        const char *en = (const char *)(b + names[i]);
-        if (strcmp(en, name) == 0) {
-            return b + funcs[ords[i]];
-        }
-    }
-    return 0;
-}
+    UINT style;
+    void *lpfnWndProc;
+    int cbClsExtra;
+    int cbWndExtra;
+    HINSTANCE hInstance;
+    HICON hIcon;
+    HCURSOR hCursor;
+    HBRUSH hbrBackground;
+    const uint16_t *lpszMenuName;
+    const uint16_t *lpszClassName;
+} REAL_WNDCLASSW;
 
 // ---------------------------------------------------------------------------
-// 2. SysV -> MS x64 trampoline (up to 14 integer/pointer arguments)
+// 1. Resolved Win32 / Winsock / BCrypt / UCRT function pointers (lazy per-DLL)
 // ---------------------------------------------------------------------------
-static uint64_t win64_call(void *fn, const uint64_t *a) {
-    if (!fn) return 0;
-    uint64_t ret;
-    __asm__ volatile(
-        "pushq %%rbp\n\t"
-        "movq %%rsp, %%rbp\n\t"
-        "subq $0x78, %%rsp\n\t"
-        "andq $-16, %%rsp\n\t"
-        "movq 32(%%rsi), %%rax\n\t"  "movq %%rax, 0x20(%%rsp)\n\t"
-        "movq 40(%%rsi), %%rax\n\t"  "movq %%rax, 0x28(%%rsp)\n\t"
-        "movq 48(%%rsi), %%rax\n\t"  "movq %%rax, 0x30(%%rsp)\n\t"
-        "movq 56(%%rsi), %%rax\n\t"  "movq %%rax, 0x38(%%rsp)\n\t"
-        "movq 64(%%rsi), %%rax\n\t"  "movq %%rax, 0x40(%%rsp)\n\t"
-        "movq 72(%%rsi), %%rax\n\t"  "movq %%rax, 0x48(%%rsp)\n\t"
-        "movq 80(%%rsi), %%rax\n\t"  "movq %%rax, 0x50(%%rsp)\n\t"
-        "movq 88(%%rsi), %%rax\n\t"  "movq %%rax, 0x58(%%rsp)\n\t"
-        "movq 96(%%rsi), %%rax\n\t"  "movq %%rax, 0x60(%%rsp)\n\t"
-        "movq 104(%%rsi), %%rax\n\t" "movq %%rax, 0x68(%%rsp)\n\t"
-        "movq 0(%%rsi), %%rcx\n\t"
-        "movq 8(%%rsi), %%rdx\n\t"
-        "movq 16(%%rsi), %%r8\n\t"
-        "movq 24(%%rsi), %%r9\n\t"
-        "callq *%%rdi\n\t"
-        "movq %%rbp, %%rsp\n\t"
-        "popq %%rbp\n\t"
-        : "=a"(ret)
-        : "D"(fn), "S"(a)
-        : "rcx", "rdx", "r8", "r9", "r10", "r11", "memory", "cc"
-    );
-    return ret;
-}
-static inline uint64_t wc0(void *f) { uint64_t a[14]={0}; return win64_call(f,a); }
-static inline uint64_t wc1(void *f, uint64_t a0) { uint64_t a[14]={a0}; return win64_call(f,a); }
-static inline uint64_t wc2(void *f, uint64_t a0, uint64_t a1) { uint64_t a[14]={a0,a1}; return win64_call(f,a); }
-static inline uint64_t wc3(void *f, uint64_t a0, uint64_t a1, uint64_t a2) { uint64_t a[14]={a0,a1,a2}; return win64_call(f,a); }
-static inline uint64_t wc4(void *f, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) { uint64_t a[14]={a0,a1,a2,a3}; return win64_call(f,a); }
-static inline uint64_t wc5(void *f, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) { uint64_t a[14]={a0,a1,a2,a3,a4}; return win64_call(f,a); }
-static inline uint64_t wc6(void *f, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) { uint64_t a[14]={a0,a1,a2,a3,a4,a5}; return win64_call(f,a); }
-static inline uint64_t wc7(void *f, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) { uint64_t a[14]={a0,a1,a2,a3,a4,a5,a6}; return win64_call(f,a); }
-static inline uint64_t wc8(void *f, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) { uint64_t a[14]={a0,a1,a2,a3,a4,a5,a6,a7}; return win64_call(f,a); }
-static inline uint64_t wc10(void *f, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9) { uint64_t a[14]={a0,a1,a2,a3,a4,a5,a6,a7,a8,a9}; return win64_call(f,a); }
-static inline uint64_t wc12(void *f, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9, uint64_t a10, uint64_t a11) { uint64_t a[14]={a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11}; return win64_call(f,a); }
-static inline uint64_t wc13(void *f, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9, uint64_t a10, uint64_t a11, uint64_t a12) { uint64_t a[14]={a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12}; return win64_call(f,a); }
-
-// ---------------------------------------------------------------------------
-// 3. Resolved Win32 / Winsock / BCrypt / UCRT function pointer table
-// ---------------------------------------------------------------------------
-static volatile int g_inited = 0;
+static int g_k32 = 0, g_ui = 0, g_ws2 = 0, g_bcr = 0, g_crt = 0;
 static void *h_k32, *h_u32, *h_g32, *h_ws2, *h_bcr, *h_imm, *h_crt;
-static void *p_errno;
-static void *pLoadLibraryA, *pGetProcAddress;
 
-static void *pInitializeCriticalSection, *pDeleteCriticalSection, *pEnterCriticalSection, *pLeaveCriticalSection;
-static void *pAcquireSRWLockExclusive, *pReleaseSRWLockExclusive;
-static void *pSleepConditionVariableSRW, *pWakeConditionVariable, *pWakeAllConditionVariable;
-static void *pGetLastError, *pSetLastError, *pCloseHandle, *pGetStdHandle, *pGetFileType;
-static void *pReadFile, *pWriteFile, *pGetOverlappedResult, *pCancelIoEx, *pDeviceIoControl;
-static void *pCreateEventA, *pCreateEventW, *pSetEvent, *pResetEvent;
-static void *pWaitForSingleObject, *pWaitForMultipleObjects;
-static void *pCreateThread, *pGetCurrentThreadId, *pSleep, *pSwitchToThread, *pExitProcess;
-static void *pGetTickCount, *pGetTickCount64, *pQueryPerformanceCounter, *pQueryPerformanceFrequency, *pGetSystemInfo;
-static void *pVirtualAlloc, *pVirtualFree, *pVirtualProtect;
-static void *pCreateFileA, *pGetFileAttributesA, *pFindFirstFileA, *pFindNextFileA, *pFindClose;
-static void *pCreateFileMappingW, *pMapViewOfFile, *pUnmapViewOfFile;
-static void *pCreatePipe, *pCreateNamedPipeA, *pConnectNamedPipe, *pPeekNamedPipe, *pSetNamedPipeHandleState, *pSetHandleInformation;
-static void *pCreateProcessA, *pTerminateProcess, *pGetExitCodeProcess, *pGetModuleFileNameA, *pGetModuleHandleW, *pGetModuleHandleA;
-static void *pAddVectoredExceptionHandler;
+// Kernel32
+static void (*pInitializeCriticalSection)(LPCRITICAL_SECTION);
+static void (*pDeleteCriticalSection)(LPCRITICAL_SECTION);
+static void (*pEnterCriticalSection)(LPCRITICAL_SECTION);
+static void (*pLeaveCriticalSection)(LPCRITICAL_SECTION);
+static void (*pAcquireSRWLockExclusive)(PSRWLOCK);
+static void (*pReleaseSRWLockExclusive)(PSRWLOCK);
+static BOOL (*pSleepConditionVariableSRW)(PCONDITION_VARIABLE, PSRWLOCK, DWORD, ULONG);
+static void (*pWakeConditionVariable)(PCONDITION_VARIABLE);
+static void (*pWakeAllConditionVariable)(PCONDITION_VARIABLE);
+static DWORD (*pGetLastError)(void);
+static void (*pSetLastError)(DWORD);
+static BOOL (*pCloseHandle)(HANDLE);
+static HANDLE (*pGetStdHandle)(DWORD);
+static DWORD (*pGetFileType)(HANDLE);
+static BOOL (*pReadFile)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+static BOOL (*pWriteFile)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
+static BOOL (*pGetOverlappedResult)(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
+static BOOL (*pCancelIoEx)(HANDLE, LPOVERLAPPED);
+static BOOL (*pDeviceIoControl)(HANDLE, DWORD, LPVOID, DWORD, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+static HANDLE (*pCreateEventA)(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCSTR);
+static HANDLE (*pCreateEventW)(LPSECURITY_ATTRIBUTES, BOOL, BOOL, const uint16_t *);
+static BOOL (*pSetEvent)(HANDLE);
+static BOOL (*pResetEvent)(HANDLE);
+static DWORD (*pWaitForSingleObject)(HANDLE, DWORD);
+static DWORD (*pWaitForMultipleObjects)(DWORD, const HANDLE *, BOOL, DWORD);
+static HANDLE (*pCreateThread)(LPSECURITY_ATTRIBUTES, SIZE_T, void *, LPVOID, DWORD, LPDWORD);
+static DWORD (*pGetCurrentThreadId)(void);
+static void (*pSleep)(DWORD);
+static BOOL (*pSwitchToThread)(void);
+static void (*pExitProcess)(UINT);
+static DWORD (*pGetTickCount)(void);
+static ULONGLONG (*pGetTickCount64)(void);
+static BOOL (*pQueryPerformanceCounter)(LARGE_INTEGER *);
+static BOOL (*pQueryPerformanceFrequency)(LARGE_INTEGER *);
+static void (*pGetSystemInfo)(LPSYSTEM_INFO);
+static LPVOID (*pVirtualAlloc)(LPVOID, SIZE_T, DWORD, DWORD);
+static BOOL (*pVirtualFree)(LPVOID, SIZE_T, DWORD);
+static BOOL (*pVirtualProtect)(LPVOID, SIZE_T, DWORD, LPDWORD);
+static HANDLE (*pCreateFileA)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+static DWORD (*pGetFileAttributesA)(LPCSTR);
+static HANDLE (*pFindFirstFileA)(LPCSTR, LPWIN32_FIND_DATAA);
+static BOOL (*pFindNextFileA)(HANDLE, LPWIN32_FIND_DATAA);
+static BOOL (*pFindClose)(HANDLE);
+static HANDLE (*pCreateFileMappingW)(HANDLE, LPSECURITY_ATTRIBUTES, DWORD, DWORD, DWORD, const uint16_t *);
+static LPVOID (*pMapViewOfFile)(HANDLE, DWORD, DWORD, DWORD, SIZE_T);
+static BOOL (*pUnmapViewOfFile)(LPCVOID);
+static BOOL (*pCreatePipe)(HANDLE *, HANDLE *, LPSECURITY_ATTRIBUTES, DWORD);
+static HANDLE (*pCreateNamedPipeA)(LPCSTR, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, LPSECURITY_ATTRIBUTES);
+static BOOL (*pConnectNamedPipe)(HANDLE, LPOVERLAPPED);
+static BOOL (*pPeekNamedPipe)(HANDLE, LPVOID, DWORD, LPDWORD, LPDWORD, LPDWORD);
+static BOOL (*pSetNamedPipeHandleState)(HANDLE, LPDWORD, LPDWORD, LPDWORD);
+static BOOL (*pSetHandleInformation)(HANDLE, DWORD, DWORD);
+static BOOL (*pCreateProcessA)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID, LPCSTR, LPSTARTUPINFOA, LPPROCESS_INFORMATION);
+static BOOL (*pTerminateProcess)(HANDLE, UINT);
+static BOOL (*pGetExitCodeProcess)(HANDLE, LPDWORD);
+static DWORD (*pGetModuleFileNameA)(HMODULE, LPSTR, DWORD);
+static HMODULE (*pGetModuleHandleW)(const uint16_t *);
+static HMODULE (*pLoadLibraryA)(LPCSTR);
+static PVOID (*pAddVectoredExceptionHandler)(ULONG, void *);
 
-static void *pRegisterClassW, *pCreateWindowExW, *pDestroyWindow, *pShowWindow, *pUpdateWindow;
-static void *pIsWindow, *pIsWindowVisible, *pSetWindowTextW, *pGetWindowTextW, *pDefWindowProcW, *pSendMessageW;
-static void *pPeekMessageW, *pTranslateMessage, *pDispatchMessageW;
-static void *pGetWindowLongW, *pSetWindowLongW, *pGetWindowLongPtrW, *pSetWindowLongPtrW;
-static void *pGetClientRect, *pAdjustWindowRect, *pClientToScreen, *pScreenToClient;
-static void *pSetWindowPos, *pGetWindowPlacement, *pSetWindowPlacement;
-static void *pMonitorFromWindow, *pGetMonitorInfoW, *pEnumDisplaySettingsW;
-static void *pClipCursor, *pShowCursor, *pSetCursorPos, *pLoadCursorW, *pTrackMouseEvent;
-static void *pBeginPaint, *pEndPaint, *pGetDC, *pReleaseDC, *pFillRect;
-static void *pGetPointerInfo, *pGetPointerTouchInfo, *pGetPointerPenInfo;
-static void *pSetProcessDpiAwarenessContext, *pSetProcessDPIAware;
+// User32 / Gdi32 / Imm32
+static ATOM (*pRegisterClassW)(const REAL_WNDCLASSW *);
+static HWND (*pCreateWindowExW)(DWORD, const uint16_t *, const uint16_t *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+static BOOL (*pDestroyWindow)(HWND);
+static BOOL (*pShowWindow)(HWND, int);
+static BOOL (*pUpdateWindow)(HWND);
+static BOOL (*pIsWindow)(HWND);
+static BOOL (*pIsWindowVisible)(HWND);
+static BOOL (*pSetWindowTextW)(HWND, const uint16_t *);
+static int (*pGetWindowTextW)(HWND, uint16_t *, int);
+static LRESULT (*pDefWindowProcW)(HWND, UINT, WPARAM, LPARAM);
+static LRESULT (*pSendMessageW)(HWND, UINT, WPARAM, LPARAM);
+static BOOL (*pPeekMessageW)(LPMSG, HWND, UINT, UINT, UINT);
+static BOOL (*pTranslateMessage)(const MSG *);
+static LRESULT (*pDispatchMessageW)(const MSG *);
+static LONG (*pGetWindowLongW)(HWND, int);
+static LONG (*pSetWindowLongW)(HWND, int, LONG);
+static LONG_PTR (*pGetWindowLongPtrW)(HWND, int);
+static LONG_PTR (*pSetWindowLongPtrW)(HWND, int, LONG_PTR);
+static BOOL (*pGetClientRect)(HWND, LPRECT);
+static BOOL (*pAdjustWindowRect)(LPRECT, DWORD, BOOL);
+static BOOL (*pClientToScreen)(HWND, LPPOINT);
+static BOOL (*pScreenToClient)(HWND, LPPOINT);
+static BOOL (*pSetWindowPos)(HWND, HWND, int, int, int, int, UINT);
+static BOOL (*pGetWindowPlacement)(HWND, WINDOWPLACEMENT *);
+static BOOL (*pSetWindowPlacement)(HWND, const WINDOWPLACEMENT *);
+static HMONITOR (*pMonitorFromWindow)(HWND, DWORD);
+static BOOL (*pGetMonitorInfoW)(HMONITOR, LPMONITORINFO);
+static BOOL (*pEnumDisplaySettingsW)(const uint16_t *, DWORD, DEVMODEW *);
+static BOOL (*pClipCursor)(const RECT *);
+static int (*pShowCursor)(BOOL);
+static BOOL (*pSetCursorPos)(int, int);
+static HCURSOR (*pLoadCursorW)(HINSTANCE, const uint16_t *);
+static BOOL (*pTrackMouseEvent)(LPTRACKMOUSEEVENT);
+static HDC (*pBeginPaint)(HWND, LPPAINTSTRUCT);
+static BOOL (*pEndPaint)(HWND, const PAINTSTRUCT *);
+static HDC (*pGetDC)(HWND);
+static int (*pReleaseDC)(HWND, HDC);
+static int (*pFillRect)(HDC, const RECT *, HBRUSH);
+static BOOL (*pGetPointerInfo)(UINT32, POINTER_INFO *);
+static BOOL (*pGetPointerTouchInfo)(UINT32, POINTER_TOUCH_INFO *);
+static BOOL (*pGetPointerPenInfo)(UINT32, POINTER_PEN_INFO *);
 
-static void *pGetStockObject, *pStretchDIBits;
-static void *pImmGetContext, *pImmReleaseContext, *pImmGetCompositionStringW;
-static void *pBCryptGenRandom;
+static HGDIOBJ (*pGetStockObject)(int);
+static int (*pStretchDIBits)(HDC, int, int, int, int, int, int, int, int, const void *, const BITMAPINFO *, UINT, DWORD);
+static HIMC (*pImmGetContext)(HWND);
+static BOOL (*pImmReleaseContext)(HWND, HIMC);
+static LONG (*pImmGetCompositionStringW)(HIMC, DWORD, LPVOID, DWORD);
 
-static void *pWSAStartup, *pWSAGetLastError, *pWSASetLastError, *pWSASocketW, *pWSAPoll;
-static void *pclosesocket, *pioctlsocket, *pbind, *plisten, *paccept, *pconnect;
-static void *psend, *precv, *psendto, *precvfrom, *pgetsockname, *pgetpeername;
-static void *psetsockopt, *pgetsockopt, *pshutdown;
-static void *pgetaddrinfo, *pfreeaddrinfo, *pinet_ntop, *pinet_pton;
+// BCrypt
+static NTSTATUS (*pBCryptGenRandom)(void *, PUCHAR, ULONG, ULONG);
 
-static void *p_open, *p_close, *p_read, *p_write, *p_lseeki64, *p_telli64;
-static void *p_get_osfhandle, *p_open_osfhandle, *p_pipe, *p_dup, *p_dup2;
-static void *p_isatty, *p_setmode, *p_setmaxstdio, *p_access, *p_unlink, *p_putenv_s;
-static void *p_mkdir, *p_chdir, *p_getcwd, *p_getpid, *p_fstat64, *p_stat64;
+// Winsock2
+static int (*pWSAStartup)(uint16_t, WSADATA *);
+static int (*pWSAGetLastError)(void);
+static void (*pWSASetLastError)(int);
+static SOCKET (*pWSASocketW)(int, int, int, void *, uint32_t, uint32_t);
+static int (*pWSAPoll)(WSAPOLLFD *, uint32_t, int);
+static int (*pclosesocket)(SOCKET);
+static int (*pioctlsocket)(SOCKET, uint32_t, uint32_t *);
+static int (*pbind)(SOCKET, const struct sockaddr *, int);
+static int (*plisten)(SOCKET, int);
+static SOCKET (*paccept)(SOCKET, struct sockaddr *, int *);
+static int (*pconnect)(SOCKET, const struct sockaddr *, int);
+static int (*psend)(SOCKET, const char *, int, int);
+static int (*precv)(SOCKET, char *, int, int);
+static int (*psendto)(SOCKET, const char *, int, int, const struct sockaddr *, int);
+static int (*precvfrom)(SOCKET, char *, int, int, struct sockaddr *, int *);
+static int (*pgetsockname)(SOCKET, struct sockaddr *, int *);
+static int (*pgetpeername)(SOCKET, struct sockaddr *, int *);
+static int (*psetsockopt)(SOCKET, int, int, const char *, int);
+static int (*pgetsockopt)(SOCKET, int, int, char *, int *);
+static int (*pshutdown)(SOCKET, int);
+static int (*pgetaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+static void (*pfreeaddrinfo)(struct addrinfo *);
+static const char *(*pinet_ntop)(int, const void *, char *, size_t);
+static int (*pinet_pton)(int, const char *, void *);
 
-static void *gpa(void *mod, const char *name) {
-    if (!mod || !pGetProcAddress) return 0;
-    return (void *)wc2(pGetProcAddress, (uint64_t)mod, (uint64_t)name);
+// UCRT
+static int (*p_open)(const char *, int, int);
+static int (*p_close)(int);
+static int (*p_read)(int, void *, unsigned int);
+static int (*p_write)(int, const void *, unsigned int);
+static int64_t (*p_lseeki64)(int, int64_t, int);
+static int64_t (*p_telli64)(int);
+static intptr_t (*p_get_osfhandle)(int);
+static int (*p_open_osfhandle)(intptr_t, int);
+static int (*p_pipe)(int *, unsigned int, int);
+static int (*p_dup)(int);
+static int (*p_dup2)(int, int);
+static int (*p_isatty)(int);
+static int (*p_setmode)(int, int);
+static int (*p_setmaxstdio)(int);
+static int (*p_access)(const char *, int);
+static int (*p_unlink)(const char *);
+static int (*p_putenv_s)(const char *, const char *);
+static int (*p_mkdir)(const char *);
+static int (*p_chdir)(const char *);
+static char *(*p_getcwd)(char *, int);
+static int (*p_getpid)(void);
+static int (*p_fstat64)(int, struct _stat64 *);
+static int (*p_stat64)(const char *, struct _stat64 *);
+static int *(*p_errno)(void);
+
+typedef struct { void **slot; const char *name; } W32Sym;
+
+static __attribute__((noinline)) void w32_resolve(void *mod, const W32Sym *syms, size_t n) {
+    if (!mod) return;
+    for (size_t i = 0; i < n; i++) {
+        *syms[i].slot = dlsym(mod, syms[i].name);
+    }
 }
 
-static void *lla(const char *name) {
-    if (!pLoadLibraryA) return 0;
-    return (void *)wc1(pLoadLibraryA, (uint64_t)name);
+#define S(n) { (void **)&p##n, #n }
+
+static __attribute__((noinline)) void w32_init_k32_slow(void) {
+    if (g_k32) return;
+    h_k32 = dlopen("kernel32.dll", RTLD_NOW);
+    static const W32Sym k32_syms[] = {
+        S(InitializeCriticalSection), S(DeleteCriticalSection), S(EnterCriticalSection), S(LeaveCriticalSection),
+        S(AcquireSRWLockExclusive), S(ReleaseSRWLockExclusive),
+        S(SleepConditionVariableSRW), S(WakeConditionVariable), S(WakeAllConditionVariable),
+        S(GetLastError), S(SetLastError), S(CloseHandle), S(GetStdHandle), S(GetFileType),
+        S(ReadFile), S(WriteFile), S(GetOverlappedResult), S(CancelIoEx), S(DeviceIoControl),
+        S(CreateEventA), S(CreateEventW), S(SetEvent), S(ResetEvent),
+        S(WaitForSingleObject), S(WaitForMultipleObjects),
+        S(CreateThread), S(GetCurrentThreadId), S(Sleep), S(SwitchToThread), S(ExitProcess),
+        S(GetTickCount), S(GetTickCount64), S(QueryPerformanceCounter), S(QueryPerformanceFrequency), S(GetSystemInfo),
+        S(VirtualAlloc), S(VirtualFree), S(VirtualProtect),
+        S(CreateFileA), S(GetFileAttributesA), S(FindFirstFileA), S(FindNextFileA), S(FindClose),
+        S(CreateFileMappingW), S(MapViewOfFile), S(UnmapViewOfFile),
+        S(CreatePipe), S(CreateNamedPipeA), S(ConnectNamedPipe), S(PeekNamedPipe), S(SetNamedPipeHandleState), S(SetHandleInformation),
+        S(CreateProcessA), S(TerminateProcess), S(GetExitCodeProcess), S(GetModuleFileNameA), S(GetModuleHandleW), S(LoadLibraryA),
+        S(AddVectoredExceptionHandler),
+    };
+    w32_resolve(h_k32, k32_syms, sizeof(k32_syms) / sizeof(k32_syms[0]));
+    __atomic_store_n(&g_k32, 1, __ATOMIC_RELEASE);
 }
 
-static void w32_init(void) {
-    if (g_inited) return;
-    h_k32 = find_module_base("kernel32.dll");
-    pLoadLibraryA = find_export_raw(h_k32, "LoadLibraryA");
-    pGetProcAddress = find_export_raw(h_k32, "GetProcAddress");
-
-    h_u32 = lla("user32.dll");
-    h_g32 = lla("gdi32.dll");
-    h_ws2 = lla("ws2_32.dll");
-    h_bcr = lla("bcrypt.dll");
-    h_imm = lla("imm32.dll");
-    h_crt = lla("ucrtbase.dll");
-    if (!h_crt) h_crt = lla("msvcrt.dll");
-
-    #define RK(n) p##n = gpa(h_k32, #n)
-    RK(InitializeCriticalSection); RK(DeleteCriticalSection); RK(EnterCriticalSection); RK(LeaveCriticalSection);
-    RK(AcquireSRWLockExclusive); RK(ReleaseSRWLockExclusive);
-    RK(SleepConditionVariableSRW); RK(WakeConditionVariable); RK(WakeAllConditionVariable);
-    RK(GetLastError); RK(SetLastError); RK(CloseHandle); RK(GetStdHandle); RK(GetFileType);
-    RK(ReadFile); RK(WriteFile); RK(GetOverlappedResult); RK(CancelIoEx); RK(DeviceIoControl);
-    RK(CreateEventA); RK(CreateEventW); RK(SetEvent); RK(ResetEvent);
-    RK(WaitForSingleObject); RK(WaitForMultipleObjects);
-    RK(CreateThread); RK(GetCurrentThreadId); RK(Sleep); RK(SwitchToThread); RK(ExitProcess);
-    RK(GetTickCount); RK(GetTickCount64); RK(QueryPerformanceCounter); RK(QueryPerformanceFrequency); RK(GetSystemInfo);
-    RK(VirtualAlloc); RK(VirtualFree); RK(VirtualProtect);
-    RK(CreateFileA); RK(GetFileAttributesA); RK(FindFirstFileA); RK(FindNextFileA); RK(FindClose);
-    RK(CreateFileMappingW); RK(MapViewOfFile); RK(UnmapViewOfFile);
-    RK(CreatePipe); RK(CreateNamedPipeA); RK(ConnectNamedPipe); RK(PeekNamedPipe); RK(SetNamedPipeHandleState); RK(SetHandleInformation);
-    RK(CreateProcessA); RK(TerminateProcess); RK(GetExitCodeProcess); RK(GetModuleFileNameA); RK(GetModuleHandleW); RK(GetModuleHandleA);
-    RK(AddVectoredExceptionHandler);
-    #undef RK
-
-    #define RU(n) p##n = gpa(h_u32, #n)
-    RU(RegisterClassW); RU(CreateWindowExW); RU(DestroyWindow); RU(ShowWindow); RU(UpdateWindow);
-    RU(IsWindow); RU(IsWindowVisible); RU(SetWindowTextW); RU(GetWindowTextW); RU(DefWindowProcW); RU(SendMessageW);
-    RU(PeekMessageW); RU(TranslateMessage); RU(DispatchMessageW);
-    RU(GetWindowLongW); RU(SetWindowLongW); RU(GetWindowLongPtrW); RU(SetWindowLongPtrW);
-    RU(GetClientRect); RU(AdjustWindowRect); RU(ClientToScreen); RU(ScreenToClient);
-    RU(SetWindowPos); RU(GetWindowPlacement); RU(SetWindowPlacement);
-    RU(MonitorFromWindow); RU(GetMonitorInfoW); RU(EnumDisplaySettingsW);
-    RU(ClipCursor); RU(ShowCursor); RU(SetCursorPos); RU(LoadCursorW); RU(TrackMouseEvent);
-    RU(BeginPaint); RU(EndPaint); RU(GetDC); RU(ReleaseDC); RU(FillRect);
-    RU(GetPointerInfo); RU(GetPointerTouchInfo); RU(GetPointerPenInfo);
-    RU(SetProcessDpiAwarenessContext); RU(SetProcessDPIAware);
-    #undef RU
-
-    pGetStockObject = gpa(h_g32, "GetStockObject");
-    pStretchDIBits = gpa(h_g32, "StretchDIBits");
-    pImmGetContext = gpa(h_imm, "ImmGetContext");
-    pImmReleaseContext = gpa(h_imm, "ImmReleaseContext");
-    pImmGetCompositionStringW = gpa(h_imm, "ImmGetCompositionStringW");
-    pBCryptGenRandom = gpa(h_bcr, "BCryptGenRandom");
-
-    #define RW(n) p##n = gpa(h_ws2, #n)
-    RW(WSAStartup); RW(WSAGetLastError); RW(WSASetLastError); RW(WSASocketW); RW(WSAPoll);
-    RW(closesocket); RW(ioctlsocket); RW(bind); RW(listen); RW(accept); RW(connect);
-    RW(send); RW(recv); RW(sendto); RW(recvfrom); RW(getsockname); RW(getpeername);
-    RW(setsockopt); RW(getsockopt); RW(shutdown);
-    RW(getaddrinfo); RW(freeaddrinfo); RW(inet_ntop); RW(inet_pton);
-    #undef RW
-
-    #define RC(n) p##n = gpa(h_crt, #n)
-    RC(_open); RC(_close); RC(_read); RC(_write); RC(_lseeki64); RC(_telli64);
-    RC(_get_osfhandle); RC(_open_osfhandle); RC(_pipe); RC(_dup); RC(_dup2);
-    RC(_isatty); RC(_setmode); RC(_setmaxstdio); RC(_access); RC(_unlink); RC(_putenv_s);
-    RC(_mkdir); RC(_chdir); RC(_getcwd); RC(_getpid); RC(_fstat64); RC(_stat64); p_errno = gpa(h_crt, "_errno");
-    #undef RC
-
-    g_inited = 1;
+static inline void w32_k32(void) {
+    if (__builtin_expect(!g_k32, 0)) w32_init_k32_slow();
 }
+
+static __attribute__((noinline)) void w32_init_ui_slow(void) {
+    if (g_ui) return;
+    h_u32 = dlopen("user32.dll", RTLD_NOW);
+    h_g32 = dlopen("gdi32.dll", RTLD_NOW);
+    h_imm = dlopen("imm32.dll", RTLD_NOW);
+    static const W32Sym u32_syms[] = {
+        S(RegisterClassW), S(CreateWindowExW), S(DestroyWindow), S(ShowWindow), S(UpdateWindow),
+        S(IsWindow), S(IsWindowVisible), S(SetWindowTextW), S(GetWindowTextW), S(DefWindowProcW), S(SendMessageW),
+        S(PeekMessageW), S(TranslateMessage), S(DispatchMessageW),
+        S(GetWindowLongW), S(SetWindowLongW), S(GetWindowLongPtrW), S(SetWindowLongPtrW),
+        S(GetClientRect), S(AdjustWindowRect), S(ClientToScreen), S(ScreenToClient),
+        S(SetWindowPos), S(GetWindowPlacement), S(SetWindowPlacement),
+        S(MonitorFromWindow), S(GetMonitorInfoW), S(EnumDisplaySettingsW),
+        S(ClipCursor), S(ShowCursor), S(SetCursorPos), S(LoadCursorW), S(TrackMouseEvent),
+        S(BeginPaint), S(EndPaint), S(GetDC), S(ReleaseDC), S(FillRect),
+        S(GetPointerInfo), S(GetPointerTouchInfo), S(GetPointerPenInfo),
+    };
+    static const W32Sym g32_syms[] = { S(GetStockObject), S(StretchDIBits) };
+    static const W32Sym imm_syms[] = { S(ImmGetContext), S(ImmReleaseContext), S(ImmGetCompositionStringW) };
+    w32_resolve(h_u32, u32_syms, sizeof(u32_syms) / sizeof(u32_syms[0]));
+    w32_resolve(h_g32, g32_syms, sizeof(g32_syms) / sizeof(g32_syms[0]));
+    w32_resolve(h_imm, imm_syms, sizeof(imm_syms) / sizeof(imm_syms[0]));
+    __atomic_store_n(&g_ui, 1, __ATOMIC_RELEASE);
+}
+
+static inline void w32_ui(void) {
+    if (__builtin_expect(!g_ui, 0)) w32_init_ui_slow();
+}
+
+static __attribute__((noinline)) void w32_init_ws2_slow(void) {
+    if (g_ws2) return;
+    h_ws2 = dlopen("ws2_32.dll", RTLD_NOW);
+    static const W32Sym ws2_syms[] = {
+        S(WSAStartup), S(WSAGetLastError), S(WSASetLastError), S(WSASocketW), S(WSAPoll),
+        S(closesocket), S(ioctlsocket), S(bind), S(listen), S(accept), S(connect),
+        S(send), S(recv), S(sendto), S(recvfrom), S(getsockname), S(getpeername),
+        S(setsockopt), S(getsockopt), S(shutdown),
+        S(getaddrinfo), S(freeaddrinfo), S(inet_ntop), S(inet_pton),
+    };
+    w32_resolve(h_ws2, ws2_syms, sizeof(ws2_syms) / sizeof(ws2_syms[0]));
+    __atomic_store_n(&g_ws2, 1, __ATOMIC_RELEASE);
+}
+
+static inline void w32_ws2(void) {
+    if (__builtin_expect(!g_ws2, 0)) w32_init_ws2_slow();
+}
+
+static __attribute__((noinline)) void w32_init_bcr_slow(void) {
+    if (g_bcr) return;
+    h_bcr = dlopen("bcrypt.dll", RTLD_NOW);
+    static const W32Sym bcr_syms[] = { S(BCryptGenRandom) };
+    w32_resolve(h_bcr, bcr_syms, 1);
+    __atomic_store_n(&g_bcr, 1, __ATOMIC_RELEASE);
+}
+
+static inline void w32_bcr(void) {
+    if (__builtin_expect(!g_bcr, 0)) w32_init_bcr_slow();
+}
+
+static __attribute__((noinline)) void w32_init_crt_slow(void) {
+    if (g_crt) return;
+    h_crt = dlopen("ucrtbase.dll", RTLD_NOW);
+    if (!h_crt) h_crt = dlopen("msvcrt.dll", RTLD_NOW);
+    static const W32Sym crt_syms[] = {
+        S(_open), S(_close), S(_read), S(_write), S(_lseeki64), S(_telli64),
+        S(_get_osfhandle), S(_open_osfhandle), S(_pipe), S(_dup), S(_dup2),
+        S(_isatty), S(_setmode), S(_setmaxstdio), S(_access), S(_unlink), S(_putenv_s),
+        S(_mkdir), S(_chdir), S(_getcwd), S(_getpid), S(_fstat64), S(_stat64),
+        S(_errno),
+    };
+    w32_resolve(h_crt, crt_syms, sizeof(crt_syms) / sizeof(crt_syms[0]));
+    __atomic_store_n(&g_crt, 1, __ATOMIC_RELEASE);
+}
+
+static inline void w32_crt(void) {
+    if (__builtin_expect(!g_crt, 0)) w32_init_crt_slow();
+}
+
+#undef S
 
 // ---------------------------------------------------------------------------
-// 4. MS x64 -> SysV callback thunks (preserving rdi, rsi, xmm6..xmm15)
-// ---------------------------------------------------------------------------
-static void *emit_ms64_to_sysv_thunk(void *disp_native, void *c_fn) {
-    w32_init();
-    uint8_t *code = (uint8_t *)wc4(pVirtualAlloc, 0, 256, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    int i = 0;
-    // Entry: rsp % 16 == 8. Push rdi, rsi -> rsp % 16 == 8.
-    code[i++] = 0x57; // push rdi
-    code[i++] = 0x56; // push rsi
-    // sub rsp, 0xA8 (160 bytes for xmm6..xmm15 + 8 bytes alignment -> rsp % 16 == 0)
-    code[i++] = 0x48; code[i++] = 0x81; code[i++] = 0xEC;
-    code[i++] = 0xA8; code[i++] = 0x00; code[i++] = 0x00; code[i++] = 0x00;
-    // Save xmm6..xmm15 at [rsp + 0x00 .. 0x90]
-    // movaps [rsp+disp8], xmm6: 0F 29 74 24 disp8  (xmm6=6, xmm7=7)
-    code[i++] = 0x0F; code[i++] = 0x29; code[i++] = 0x74; code[i++] = 0x24; code[i++] = 0x00; // xmm6
-    code[i++] = 0x0F; code[i++] = 0x29; code[i++] = 0x7C; code[i++] = 0x24; code[i++] = 0x10; // xmm7
-    // xmm8..xmm15: 44 0F 29 (04|0C|14|1C|24|2C|34|3C) 24 disp8 (note disp8 >= 0x80 uses disp32!)
-    for (int r = 0; r < 8; r++) {
-        uint32_t off = (uint32_t)(0x20 + r * 0x10);
-        code[i++] = 0x44; code[i++] = 0x0F; code[i++] = 0x29;
-        code[i++] = (uint8_t)(0x84 | (r << 3)); // mod=10 (disp32), rm=100 (SIB)
-        code[i++] = 0x24; // SIB: rsp
-        memcpy(code + i, &off, 4); i += 4;
-    }
-    // Move MS x64 args (rcx, rdx, r8, r9) -> SysV args (rdi, rsi, rdx, rcx)
-    code[i++] = 0x48; code[i++] = 0x89; code[i++] = 0xCF; // mov rdi, rcx
-    code[i++] = 0x48; code[i++] = 0x89; code[i++] = 0xD6; // mov rsi, rdx
-    code[i++] = 0x4C; code[i++] = 0x89; code[i++] = 0xC2; // mov rdx, r8
-    code[i++] = 0x4C; code[i++] = 0x89; code[i++] = 0xC9; // mov rcx, r9
-    // movabs r8, c_fn
-    code[i++] = 0x49; code[i++] = 0xB8;
-    uint64_t fnv = (uint64_t)(uintptr_t)c_fn;
-    memcpy(code + i, &fnv, 8); i += 8;
-    // movabs rax, disp_native
-    code[i++] = 0x48; code[i++] = 0xB8;
-    uint64_t dv = (uint64_t)(uintptr_t)disp_native;
-    memcpy(code + i, &dv, 8); i += 8;
-    // call rax
-    code[i++] = 0xFF; code[i++] = 0xD0;
-    // Restore xmm6..xmm15
-    code[i++] = 0x0F; code[i++] = 0x28; code[i++] = 0x74; code[i++] = 0x24; code[i++] = 0x00; // xmm6
-    code[i++] = 0x0F; code[i++] = 0x28; code[i++] = 0x7C; code[i++] = 0x24; code[i++] = 0x10; // xmm7
-    for (int r = 0; r < 8; r++) {
-        uint32_t off = (uint32_t)(0x20 + r * 0x10);
-        code[i++] = 0x44; code[i++] = 0x0F; code[i++] = 0x28;
-        code[i++] = (uint8_t)(0x84 | (r << 3));
-        code[i++] = 0x24;
-        memcpy(code + i, &off, 4); i += 4;
-    }
-    // add rsp, 0xA8; pop rsi; pop rdi; ret
-    code[i++] = 0x48; code[i++] = 0x81; code[i++] = 0xC4;
-    code[i++] = 0xA8; code[i++] = 0x00; code[i++] = 0x00; code[i++] = 0x00;
-    code[i++] = 0x5E;
-    code[i++] = 0x5F;
-    code[i++] = 0xC3;
-    return code;
-}
-
-static void *capture_call_target(uint8_t *ra) {
-    if (ra && ra[-5] == 0xE8) {
-        int32_t rel = *(int32_t *)(ra - 4);
-        return (void *)(ra + rel);
-    }
-    return 0;
-}
-
-static void *g_disp_wndproc = 0;
-static volatile int g_cap_wndproc = 0;
-__attribute__((noinline))
-LRESULT ftlc_disp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, void *c_fn) {
-    if (g_cap_wndproc) {
-        g_disp_wndproc = capture_call_target((uint8_t *)__builtin_return_address(0));
-        return 0;
-    }
-    WNDPROC fn = (WNDPROC)c_fn;
-    return fn(hwnd, msg, wp, lp);
-}
-
-static void *g_disp_thread = 0;
-static volatile int g_cap_thread = 0;
-__attribute__((noinline))
-DWORD ftlc_disp_thread(LPVOID arg, uint64_t u1, uint64_t u2, uint64_t u3, void *c_fn) {
-    (void)u1; (void)u2; (void)u3;
-    if (g_cap_thread) {
-        g_disp_thread = capture_call_target((uint8_t *)__builtin_return_address(0));
-        return 0;
-    }
-    LPTHREAD_START_ROUTINE fn = (LPTHREAD_START_ROUTINE)c_fn;
-    return fn(arg);
-}
-
-static void *g_disp_veh = 0;
-static volatile int g_cap_veh = 0;
-__attribute__((noinline))
-LONG ftlc_disp_veh(PEXCEPTION_POINTERS ep, uint64_t u1, uint64_t u2, uint64_t u3, void *c_fn) {
-    (void)u1; (void)u2; (void)u3;
-    if (g_cap_veh) {
-        g_disp_veh = capture_call_target((uint8_t *)__builtin_return_address(0));
-        return 0;
-    }
-    PVECTORED_EXCEPTION_HANDLER fn = (PVECTORED_EXCEPTION_HANDLER)c_fn;
-    return fn(ep);
-}
-
-static void *wrap_wndproc(WNDPROC fn) {
-    if (!g_disp_wndproc) {
-        volatile uint64_t v0=0,v1=0,v2=0,v3=0; void *volatile vp=0;
-        g_cap_wndproc = 1;
-        ftlc_disp_wndproc((HWND)v0, (UINT)v1, (WPARAM)v2, (LPARAM)v3, vp);
-        g_cap_wndproc = 0;
-    }
-    return emit_ms64_to_sysv_thunk(g_disp_wndproc, (void *)fn);
-}
-
-static void *wrap_thread(LPTHREAD_START_ROUTINE fn) {
-    if (!g_disp_thread) {
-        volatile uint64_t v0=0,v1=0,v2=0,v3=0; void *volatile vp=0;
-        g_cap_thread = 1;
-        ftlc_disp_thread((LPVOID)v0, v1, v2, v3, vp);
-        g_cap_thread = 0;
-    }
-    return emit_ms64_to_sysv_thunk(g_disp_thread, (void *)fn);
-}
-
-static void *wrap_veh(PVECTORED_EXCEPTION_HANDLER fn) {
-    if (!g_disp_veh) {
-        volatile uint64_t v0=0,v1=0,v2=0,v3=0; void *volatile vp=0;
-        g_cap_veh = 1;
-        ftlc_disp_veh((PEXCEPTION_POINTERS)v0, v1, v2, v3, vp);
-        g_cap_veh = 0;
-    }
-    return emit_ms64_to_sysv_thunk(g_disp_veh, (void *)fn);
-}
-
-// ---------------------------------------------------------------------------
-// 5. UTF-32 (FTLC wchar_t) <-> UTF-16 (Win32) & UTF-8 helpers
+// 2. UTF-32 (FTLC wchar_t) <-> UTF-16 (Win32) & UTF-8 helpers
 // ---------------------------------------------------------------------------
 static uint16_t *w32_to_u16_alloc(const wchar_t *s) {
     if (!s) return 0;
@@ -499,145 +425,110 @@ int ftlc_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR src, int cchSrc, LPST
 }
 
 // ---------------------------------------------------------------------------
-// 6. GetProcAddress special wrappers (so C code calling returned fn ptrs uses SysV)
+// 3. Dynamic lookup & Kernel32 wrappers
 // ---------------------------------------------------------------------------
-static BOOL wrap_SetProcessDpiAwarenessContext(void *ctx) {
-    w32_init();
-    if (!pSetProcessDpiAwarenessContext) return 0;
-    return (BOOL)wc1(pSetProcessDpiAwarenessContext, (uint64_t)ctx);
-}
-
-static BOOL wrap_SetProcessDPIAware(void) {
-    w32_init();
-    if (!pSetProcessDPIAware) return 0;
-    return (BOOL)wc0(pSetProcessDPIAware);
-}
-
 void *ftlc_GetProcAddress(HMODULE h, LPCSTR name) {
-    w32_init();
-    if (!name || (uintptr_t)name < 0x10000u) return 0;
-    if (strcmp(name, "SetProcessDpiAwarenessContext") == 0) {
-        return pSetProcessDpiAwarenessContext ? (void *)wrap_SetProcessDpiAwarenessContext : 0;
-    }
-    if (strcmp(name, "SetProcessDPIAware") == 0) {
-        return pSetProcessDPIAware ? (void *)wrap_SetProcessDPIAware : 0;
-    }
-    return 0;
+    if (!h || !name || (uintptr_t)name < 0x10000u) return 0;
+    return dlsym(h, name);
 }
 
-// ---------------------------------------------------------------------------
-// 7. Kernel32 wrappers
-// ---------------------------------------------------------------------------
-void ftlc_InitializeCriticalSection(LPCRITICAL_SECTION cs) { w32_init(); wc1(pInitializeCriticalSection, (uint64_t)cs); }
-void ftlc_DeleteCriticalSection(LPCRITICAL_SECTION cs) { w32_init(); wc1(pDeleteCriticalSection, (uint64_t)cs); }
-void ftlc_EnterCriticalSection(LPCRITICAL_SECTION cs) { w32_init(); wc1(pEnterCriticalSection, (uint64_t)cs); }
-void ftlc_LeaveCriticalSection(LPCRITICAL_SECTION cs) { w32_init(); wc1(pLeaveCriticalSection, (uint64_t)cs); }
-void ftlc_AcquireSRWLockExclusive(PSRWLOCK l) { w32_init(); wc1(pAcquireSRWLockExclusive, (uint64_t)l); }
-void ftlc_ReleaseSRWLockExclusive(PSRWLOCK l) { w32_init(); wc1(pReleaseSRWLockExclusive, (uint64_t)l); }
-BOOL ftlc_SleepConditionVariableSRW(PCONDITION_VARIABLE cv, PSRWLOCK l, DWORD ms, ULONG fl) { w32_init(); return (BOOL)wc4(pSleepConditionVariableSRW, (uint64_t)cv, (uint64_t)l, ms, fl); }
-void ftlc_WakeConditionVariable(PCONDITION_VARIABLE cv) { w32_init(); wc1(pWakeConditionVariable, (uint64_t)cv); }
-void ftlc_WakeAllConditionVariable(PCONDITION_VARIABLE cv) { w32_init(); wc1(pWakeAllConditionVariable, (uint64_t)cv); }
-DWORD ftlc_GetLastError(void) { w32_init(); return (DWORD)wc0(pGetLastError); }
-void ftlc_SetLastError(DWORD err) { w32_init(); wc1(pSetLastError, err); }
-BOOL ftlc_CloseHandle(HANDLE h) { w32_init(); return (BOOL)wc1(pCloseHandle, (uint64_t)h); }
-HANDLE ftlc_GetStdHandle(DWORD n) { w32_init(); return (HANDLE)wc1(pGetStdHandle, n); }
-DWORD ftlc_GetFileType(HANDLE h) { w32_init(); return (DWORD)wc1(pGetFileType, (uint64_t)h); }
-BOOL ftlc_ReadFile(HANDLE h, LPVOID b, DWORD n, LPDWORD r, LPOVERLAPPED ov) { w32_init(); return (BOOL)wc5(pReadFile, (uint64_t)h, (uint64_t)b, n, (uint64_t)r, (uint64_t)ov); }
-BOOL ftlc_WriteFile(HANDLE h, LPCVOID b, DWORD n, LPDWORD w, LPOVERLAPPED ov) { w32_init(); return (BOOL)wc5(pWriteFile, (uint64_t)h, (uint64_t)b, n, (uint64_t)w, (uint64_t)ov); }
-BOOL ftlc_GetOverlappedResult(HANDLE h, LPOVERLAPPED ov, LPDWORD x, BOOL wt) { w32_init(); return (BOOL)wc4(pGetOverlappedResult, (uint64_t)h, (uint64_t)ov, (uint64_t)x, wt); }
-BOOL ftlc_CancelIoEx(HANDLE h, LPOVERLAPPED ov) { w32_init(); return (BOOL)wc2(pCancelIoEx, (uint64_t)h, (uint64_t)ov); }
-BOOL ftlc_DeviceIoControl(HANDLE h, DWORD c, LPVOID ib, DWORD is, LPVOID ob, DWORD os, LPDWORD r, LPOVERLAPPED ov) { w32_init(); return (BOOL)wc8(pDeviceIoControl, (uint64_t)h, c, (uint64_t)ib, is, (uint64_t)ob, os, (uint64_t)r, (uint64_t)ov); }
-HANDLE ftlc_CreateEventA(LPSECURITY_ATTRIBUTES sa, BOOL m, BOOL i, LPCSTR n) { w32_init(); return (HANDLE)wc4(pCreateEventA, (uint64_t)sa, m, i, (uint64_t)n); }
+void ftlc_InitializeCriticalSection(LPCRITICAL_SECTION cs) { w32_k32(); if (pInitializeCriticalSection) pInitializeCriticalSection(cs); }
+void ftlc_DeleteCriticalSection(LPCRITICAL_SECTION cs) { w32_k32(); if (pDeleteCriticalSection) pDeleteCriticalSection(cs); }
+void ftlc_EnterCriticalSection(LPCRITICAL_SECTION cs) { w32_k32(); if (pEnterCriticalSection) pEnterCriticalSection(cs); }
+void ftlc_LeaveCriticalSection(LPCRITICAL_SECTION cs) { w32_k32(); if (pLeaveCriticalSection) pLeaveCriticalSection(cs); }
+void ftlc_AcquireSRWLockExclusive(PSRWLOCK l) { w32_k32(); if (pAcquireSRWLockExclusive) pAcquireSRWLockExclusive(l); }
+void ftlc_ReleaseSRWLockExclusive(PSRWLOCK l) { w32_k32(); if (pReleaseSRWLockExclusive) pReleaseSRWLockExclusive(l); }
+BOOL ftlc_SleepConditionVariableSRW(PCONDITION_VARIABLE cv, PSRWLOCK l, DWORD ms, ULONG fl) { w32_k32(); return pSleepConditionVariableSRW ? pSleepConditionVariableSRW(cv, l, ms, fl) : 0; }
+void ftlc_WakeConditionVariable(PCONDITION_VARIABLE cv) { w32_k32(); if (pWakeConditionVariable) pWakeConditionVariable(cv); }
+void ftlc_WakeAllConditionVariable(PCONDITION_VARIABLE cv) { w32_k32(); if (pWakeAllConditionVariable) pWakeAllConditionVariable(cv); }
+DWORD ftlc_GetLastError(void) { w32_k32(); return pGetLastError ? pGetLastError() : 0; }
+void ftlc_SetLastError(DWORD err) { w32_k32(); if (pSetLastError) pSetLastError(err); }
+BOOL ftlc_CloseHandle(HANDLE h) { w32_k32(); return pCloseHandle ? pCloseHandle(h) : 0; }
+HANDLE ftlc_GetStdHandle(DWORD n) { w32_k32(); return pGetStdHandle ? pGetStdHandle(n) : 0; }
+DWORD ftlc_GetFileType(HANDLE h) { w32_k32(); return pGetFileType ? pGetFileType(h) : 0; }
+BOOL ftlc_ReadFile(HANDLE h, LPVOID b, DWORD n, LPDWORD r, LPOVERLAPPED ov) { w32_k32(); return pReadFile ? pReadFile(h, b, n, r, ov) : 0; }
+BOOL ftlc_WriteFile(HANDLE h, LPCVOID b, DWORD n, LPDWORD w, LPOVERLAPPED ov) { w32_k32(); return pWriteFile ? pWriteFile(h, b, n, w, ov) : 0; }
+BOOL ftlc_GetOverlappedResult(HANDLE h, LPOVERLAPPED ov, LPDWORD x, BOOL wt) { w32_k32(); return pGetOverlappedResult ? pGetOverlappedResult(h, ov, x, wt) : 0; }
+BOOL ftlc_CancelIoEx(HANDLE h, LPOVERLAPPED ov) { w32_k32(); return pCancelIoEx ? pCancelIoEx(h, ov) : 0; }
+BOOL ftlc_DeviceIoControl(HANDLE h, DWORD c, LPVOID ib, DWORD is, LPVOID ob, DWORD os, LPDWORD r, LPOVERLAPPED ov) { w32_k32(); return pDeviceIoControl ? pDeviceIoControl(h, c, ib, is, ob, os, r, ov) : 0; }
+HANDLE ftlc_CreateEventA(LPSECURITY_ATTRIBUTES sa, BOOL m, BOOL i, LPCSTR n) { w32_k32(); return pCreateEventA ? pCreateEventA(sa, m, i, n) : 0; }
 HANDLE ftlc_CreateEventW(LPSECURITY_ATTRIBUTES sa, BOOL m, BOOL i, LPCWSTR n) {
-    w32_init();
+    w32_k32();
     uint16_t *u = w32_to_u16_alloc(n);
-    HANDLE h = (HANDLE)wc4(pCreateEventW, (uint64_t)sa, m, i, (uint64_t)u);
+    HANDLE h = pCreateEventW ? pCreateEventW(sa, m, i, u) : 0;
     w32_free_u16(n, u);
     return h;
 }
-BOOL ftlc_SetEvent(HANDLE h) { w32_init(); return (BOOL)wc1(pSetEvent, (uint64_t)h); }
-BOOL ftlc_ResetEvent(HANDLE h) { w32_init(); return (BOOL)wc1(pResetEvent, (uint64_t)h); }
-DWORD ftlc_WaitForSingleObject(HANDLE h, DWORD ms) { w32_init(); return (DWORD)wc2(pWaitForSingleObject, (uint64_t)h, ms); }
-DWORD ftlc_WaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms) { w32_init(); return (DWORD)wc4(pWaitForMultipleObjects, n, (uint64_t)hs, all, ms); }
+BOOL ftlc_SetEvent(HANDLE h) { w32_k32(); return pSetEvent ? pSetEvent(h) : 0; }
+BOOL ftlc_ResetEvent(HANDLE h) { w32_k32(); return pResetEvent ? pResetEvent(h) : 0; }
+DWORD ftlc_WaitForSingleObject(HANDLE h, DWORD ms) { w32_k32(); return pWaitForSingleObject ? pWaitForSingleObject(h, ms) : 0; }
+DWORD ftlc_WaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms) { w32_k32(); return pWaitForMultipleObjects ? pWaitForMultipleObjects(n, hs, all, ms) : 0; }
 HANDLE ftlc_CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T st, LPTHREAD_START_ROUTINE fn, LPVOID arg, DWORD fl, LPDWORD tid) {
-    w32_init();
-    void *thunk = wrap_thread(fn);
-    return (HANDLE)wc6(pCreateThread, (uint64_t)sa, st, (uint64_t)thunk, (uint64_t)arg, fl, (uint64_t)tid);
+    w32_k32();
+    void *cb = fn ? (void *)__builtin_ftl_callback(fn) : 0;
+    return pCreateThread ? pCreateThread(sa, st, cb, arg, fl, tid) : 0;
 }
-DWORD ftlc_GetCurrentThreadId(void) { w32_init(); return (DWORD)wc0(pGetCurrentThreadId); }
-void ftlc_Sleep(DWORD ms) { w32_init(); wc1(pSleep, ms); }
-BOOL ftlc_SwitchToThread(void) { w32_init(); return (BOOL)wc0(pSwitchToThread); }
-void ftlc_ExitProcess(UINT code) { w32_init(); wc1(pExitProcess, code); }
-DWORD ftlc_GetTickCount(void) { w32_init(); return (DWORD)wc0(pGetTickCount); }
-ULONGLONG ftlc_GetTickCount64(void) { w32_init(); return wc0(pGetTickCount64); }
-BOOL ftlc_QueryPerformanceCounter(LARGE_INTEGER *o) { w32_init(); return (BOOL)wc1(pQueryPerformanceCounter, (uint64_t)o); }
-BOOL ftlc_QueryPerformanceFrequency(LARGE_INTEGER *o) { w32_init(); return (BOOL)wc1(pQueryPerformanceFrequency, (uint64_t)o); }
-void ftlc_GetSystemInfo(LPSYSTEM_INFO o) { w32_init(); wc1(pGetSystemInfo, (uint64_t)o); }
-LPVOID ftlc_VirtualAlloc(LPVOID a, SIZE_T s, DWORD t, DWORD p) { w32_init(); return (LPVOID)wc4(pVirtualAlloc, (uint64_t)a, s, t, p); }
-BOOL ftlc_VirtualFree(LPVOID a, SIZE_T s, DWORD t) { w32_init(); return (BOOL)wc3(pVirtualFree, (uint64_t)a, s, t); }
-BOOL ftlc_VirtualProtect(LPVOID a, SIZE_T s, DWORD p, LPDWORD op) { w32_init(); return (BOOL)wc4(pVirtualProtect, (uint64_t)a, s, p, (uint64_t)op); }
-HANDLE ftlc_CreateFileA(LPCSTR n, DWORD a, DWORD sh, LPSECURITY_ATTRIBUTES sa, DWORD d, DWORD fl, HANDLE t) { w32_init(); return (HANDLE)wc7(pCreateFileA, (uint64_t)n, a, sh, (uint64_t)sa, d, fl, (uint64_t)t); }
-DWORD ftlc_GetFileAttributesA(LPCSTR n) { w32_init(); return (DWORD)wc1(pGetFileAttributesA, (uint64_t)n); }
-HANDLE ftlc_FindFirstFileA(LPCSTR n, LPWIN32_FIND_DATAA fd) { w32_init(); return (HANDLE)wc2(pFindFirstFileA, (uint64_t)n, (uint64_t)fd); }
-BOOL ftlc_FindNextFileA(HANDLE h, LPWIN32_FIND_DATAA fd) { w32_init(); return (BOOL)wc2(pFindNextFileA, (uint64_t)h, (uint64_t)fd); }
-BOOL ftlc_FindClose(HANDLE h) { w32_init(); return (BOOL)wc1(pFindClose, (uint64_t)h); }
+DWORD ftlc_GetCurrentThreadId(void) { w32_k32(); return pGetCurrentThreadId ? pGetCurrentThreadId() : 0; }
+void ftlc_Sleep(DWORD ms) { w32_k32(); if (pSleep) pSleep(ms); }
+BOOL ftlc_SwitchToThread(void) { w32_k32(); return pSwitchToThread ? pSwitchToThread() : 0; }
+void ftlc_ExitProcess(UINT code) { w32_k32(); if (pExitProcess) pExitProcess(code); }
+DWORD ftlc_GetTickCount(void) { w32_k32(); return pGetTickCount ? pGetTickCount() : 0; }
+ULONGLONG ftlc_GetTickCount64(void) { w32_k32(); return pGetTickCount64 ? pGetTickCount64() : 0; }
+BOOL ftlc_QueryPerformanceCounter(LARGE_INTEGER *o) { w32_k32(); return pQueryPerformanceCounter ? pQueryPerformanceCounter(o) : 0; }
+BOOL ftlc_QueryPerformanceFrequency(LARGE_INTEGER *o) { w32_k32(); return pQueryPerformanceFrequency ? pQueryPerformanceFrequency(o) : 0; }
+void ftlc_GetSystemInfo(LPSYSTEM_INFO o) { w32_k32(); if (pGetSystemInfo) pGetSystemInfo(o); }
+LPVOID ftlc_VirtualAlloc(LPVOID a, SIZE_T s, DWORD t, DWORD p) { w32_k32(); return pVirtualAlloc ? pVirtualAlloc(a, s, t, p) : 0; }
+BOOL ftlc_VirtualFree(LPVOID a, SIZE_T s, DWORD t) { w32_k32(); return pVirtualFree ? pVirtualFree(a, s, t) : 0; }
+BOOL ftlc_VirtualProtect(LPVOID a, SIZE_T s, DWORD p, LPDWORD op) { w32_k32(); return pVirtualProtect ? pVirtualProtect(a, s, p, op) : 0; }
+HANDLE ftlc_CreateFileA(LPCSTR n, DWORD a, DWORD sh, LPSECURITY_ATTRIBUTES sa, DWORD d, DWORD fl, HANDLE t) { w32_k32(); return pCreateFileA ? pCreateFileA(n, a, sh, sa, d, fl, t) : INVALID_HANDLE_VALUE; }
+DWORD ftlc_GetFileAttributesA(LPCSTR n) { w32_k32(); return pGetFileAttributesA ? pGetFileAttributesA(n) : INVALID_FILE_ATTRIBUTES; }
+HANDLE ftlc_FindFirstFileA(LPCSTR n, LPWIN32_FIND_DATAA fd) { w32_k32(); return pFindFirstFileA ? pFindFirstFileA(n, fd) : INVALID_HANDLE_VALUE; }
+BOOL ftlc_FindNextFileA(HANDLE h, LPWIN32_FIND_DATAA fd) { w32_k32(); return pFindNextFileA ? pFindNextFileA(h, fd) : 0; }
+BOOL ftlc_FindClose(HANDLE h) { w32_k32(); return pFindClose ? pFindClose(h) : 0; }
 HANDLE ftlc_CreateFileMappingW(HANDLE hf, LPSECURITY_ATTRIBUTES sa, DWORD pr, DWORD hi, DWORD lo, LPCWSTR n) {
-    w32_init();
+    w32_k32();
     uint16_t *u = w32_to_u16_alloc(n);
-    HANDLE h = (HANDLE)wc6(pCreateFileMappingW, (uint64_t)hf, (uint64_t)sa, pr, hi, lo, (uint64_t)u);
+    HANDLE h = pCreateFileMappingW ? pCreateFileMappingW(hf, sa, pr, hi, lo, u) : 0;
     w32_free_u16(n, u);
     return h;
 }
-LPVOID ftlc_MapViewOfFile(HANDLE hm, DWORD a, DWORD hi, DWORD lo, SIZE_T b) { w32_init(); return (LPVOID)wc5(pMapViewOfFile, (uint64_t)hm, a, hi, lo, b); }
-BOOL ftlc_UnmapViewOfFile(LPCVOID a) { w32_init(); return (BOOL)wc1(pUnmapViewOfFile, (uint64_t)a); }
-BOOL ftlc_CreatePipe(HANDLE *r, HANDLE *w, LPSECURITY_ATTRIBUTES sa, DWORD sz) { w32_init(); return (BOOL)wc4(pCreatePipe, (uint64_t)r, (uint64_t)w, (uint64_t)sa, sz); }
-HANDLE ftlc_CreateNamedPipeA(LPCSTR n, DWORD om, DWORD pm, DWORD mi, DWORD ob, DWORD ib, DWORD to, LPSECURITY_ATTRIBUTES sa) { w32_init(); return (HANDLE)wc8(pCreateNamedPipeA, (uint64_t)n, om, pm, mi, ob, ib, to, (uint64_t)sa); }
-BOOL ftlc_ConnectNamedPipe(HANDLE h, LPOVERLAPPED ov) { w32_init(); return (BOOL)wc2(pConnectNamedPipe, (uint64_t)h, (uint64_t)ov); }
-BOOL ftlc_PeekNamedPipe(HANDLE h, LPVOID b, DWORD sz, LPDWORD r, LPDWORD av, LPDWORD l) { w32_init(); return (BOOL)wc6(pPeekNamedPipe, (uint64_t)h, (uint64_t)b, sz, (uint64_t)r, (uint64_t)av, (uint64_t)l); }
-BOOL ftlc_SetNamedPipeHandleState(HANDLE h, LPDWORD m, LPDWORD mc, LPDWORD ct) { w32_init(); return (BOOL)wc4(pSetNamedPipeHandleState, (uint64_t)h, (uint64_t)m, (uint64_t)mc, (uint64_t)ct); }
-BOOL ftlc_SetHandleInformation(HANDLE h, DWORD m, DWORD f) { w32_init(); return (BOOL)wc3(pSetHandleInformation, (uint64_t)h, m, f); }
+LPVOID ftlc_MapViewOfFile(HANDLE hm, DWORD a, DWORD hi, DWORD lo, SIZE_T b) { w32_k32(); return pMapViewOfFile ? pMapViewOfFile(hm, a, hi, lo, b) : 0; }
+BOOL ftlc_UnmapViewOfFile(LPCVOID a) { w32_k32(); return pUnmapViewOfFile ? pUnmapViewOfFile(a) : 0; }
+BOOL ftlc_CreatePipe(HANDLE *r, HANDLE *w, LPSECURITY_ATTRIBUTES sa, DWORD sz) { w32_k32(); return pCreatePipe ? pCreatePipe(r, w, sa, sz) : 0; }
+HANDLE ftlc_CreateNamedPipeA(LPCSTR n, DWORD om, DWORD pm, DWORD mi, DWORD ob, DWORD ib, DWORD to, LPSECURITY_ATTRIBUTES sa) { w32_k32(); return pCreateNamedPipeA ? pCreateNamedPipeA(n, om, pm, mi, ob, ib, to, sa) : INVALID_HANDLE_VALUE; }
+BOOL ftlc_ConnectNamedPipe(HANDLE h, LPOVERLAPPED ov) { w32_k32(); return pConnectNamedPipe ? pConnectNamedPipe(h, ov) : 0; }
+BOOL ftlc_PeekNamedPipe(HANDLE h, LPVOID b, DWORD sz, LPDWORD r, LPDWORD av, LPDWORD l) { w32_k32(); return pPeekNamedPipe ? pPeekNamedPipe(h, b, sz, r, av, l) : 0; }
+BOOL ftlc_SetNamedPipeHandleState(HANDLE h, LPDWORD m, LPDWORD mc, LPDWORD ct) { w32_k32(); return pSetNamedPipeHandleState ? pSetNamedPipeHandleState(h, m, mc, ct) : 0; }
+BOOL ftlc_SetHandleInformation(HANDLE h, DWORD m, DWORD f) { w32_k32(); return pSetHandleInformation ? pSetHandleInformation(h, m, f) : 0; }
 BOOL ftlc_CreateProcessA(LPCSTR app, LPSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta, BOOL inh, DWORD fl, LPVOID env, LPCSTR dir, LPSTARTUPINFOA si, LPPROCESS_INFORMATION pi) {
-    w32_init();
-    return (BOOL)wc10(pCreateProcessA, (uint64_t)app, (uint64_t)cmd, (uint64_t)pa, (uint64_t)ta, inh, fl, (uint64_t)env, (uint64_t)dir, (uint64_t)si, (uint64_t)pi);
+    w32_k32();
+    return pCreateProcessA ? pCreateProcessA(app, cmd, pa, ta, inh, fl, env, dir, si, pi) : 0;
 }
-BOOL ftlc_GetExitCodeProcess(HANDLE h, LPDWORD c) { w32_init(); return (BOOL)wc2(pGetExitCodeProcess, (uint64_t)h, (uint64_t)c); }
-BOOL ftlc_TerminateProcess(HANDLE h, UINT c) { w32_init(); return (BOOL)wc2(pTerminateProcess, (uint64_t)h, c); }
-DWORD ftlc_GetModuleFileNameA(HMODULE h, LPSTR b, DWORD sz) { w32_init(); return (DWORD)wc3(pGetModuleFileNameA, (uint64_t)h, (uint64_t)b, sz); }
+BOOL ftlc_GetExitCodeProcess(HANDLE h, LPDWORD c) { w32_k32(); return pGetExitCodeProcess ? pGetExitCodeProcess(h, c) : 0; }
+BOOL ftlc_TerminateProcess(HANDLE h, UINT c) { w32_k32(); return pTerminateProcess ? pTerminateProcess(h, c) : 0; }
+DWORD ftlc_GetModuleFileNameA(HMODULE h, LPSTR b, DWORD sz) { w32_k32(); return pGetModuleFileNameA ? pGetModuleFileNameA(h, b, sz) : 0; }
 HMODULE ftlc_GetModuleHandleW(LPCWSTR n) {
-    w32_init();
+    w32_k32();
     uint16_t *u = w32_to_u16_alloc(n);
-    HMODULE h = (HMODULE)wc1(pGetModuleHandleW, (uint64_t)u);
+    HMODULE h = pGetModuleHandleW ? pGetModuleHandleW(u) : 0;
     w32_free_u16(n, u);
     return h;
 }
-HMODULE ftlc_LoadLibraryA(LPCSTR n) { w32_init(); return (HMODULE)wc1(pLoadLibraryA, (uint64_t)n); }
+HMODULE ftlc_LoadLibraryA(LPCSTR n) { w32_k32(); return pLoadLibraryA ? pLoadLibraryA(n) : 0; }
 PVOID ftlc_AddVectoredExceptionHandler(ULONG first, PVECTORED_EXCEPTION_HANDLER h) {
-    w32_init();
-    void *thunk = wrap_veh(h);
-    return (PVOID)wc2(pAddVectoredExceptionHandler, first, (uint64_t)thunk);
+    w32_k32();
+    void *cb = h ? (void *)__builtin_ftl_callback(h) : 0;
+    return pAddVectoredExceptionHandler ? pAddVectoredExceptionHandler(first, cb) : 0;
 }
 
 // ---------------------------------------------------------------------------
-// 8. User32 / Gdi32 / Imm32 / BCrypt wrappers
+// 4. User32 / Gdi32 / Imm32 / BCrypt wrappers
 // ---------------------------------------------------------------------------
-typedef struct {
-    UINT style;
-    void *lpfnWndProc;
-    int cbClsExtra;
-    int cbWndExtra;
-    HINSTANCE hInstance;
-    HICON hIcon;
-    HCURSOR hCursor;
-    HBRUSH hbrBackground;
-    const uint16_t *lpszMenuName;
-    const uint16_t *lpszClassName;
-} REAL_WNDCLASSW;
-
 ATOM ftlc_RegisterClassW(const WNDCLASSW *wc) {
-    w32_init();
+    w32_ui();
     REAL_WNDCLASSW r;
     r.style = wc->style;
-    r.lpfnWndProc = wrap_wndproc(wc->lpfnWndProc);
+    r.lpfnWndProc = wc->lpfnWndProc ? (void *)__builtin_ftl_callback(wc->lpfnWndProc) : 0;
     r.cbClsExtra = wc->cbClsExtra;
     r.cbWndExtra = wc->cbWndExtra;
     r.hInstance = wc->hInstance;
@@ -648,31 +539,31 @@ ATOM ftlc_RegisterClassW(const WNDCLASSW *wc) {
     uint16_t *cls  = w32_to_u16_alloc(wc->lpszClassName);
     r.lpszMenuName = menu;
     r.lpszClassName = cls;
-    ATOM a = (ATOM)wc1(pRegisterClassW, (uint64_t)&r);
+    ATOM a = pRegisterClassW ? pRegisterClassW(&r) : 0;
     w32_free_u16(wc->lpszMenuName, menu);
     w32_free_u16(wc->lpszClassName, cls);
     return a;
 }
 
 HWND ftlc_CreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD style, int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, LPVOID param) {
-    w32_init();
+    w32_ui();
     uint16_t *ucls = w32_to_u16_alloc(cls);
     uint16_t *utit = w32_to_u16_alloc(title);
-    HWND hw = (HWND)wc12(pCreateWindowExW, ex, (uint64_t)ucls, (uint64_t)utit, style, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y, (uint64_t)(int64_t)w, (uint64_t)(int64_t)h, (uint64_t)parent, (uint64_t)menu, (uint64_t)inst, (uint64_t)param);
+    HWND hw = pCreateWindowExW ? pCreateWindowExW(ex, ucls, utit, style, x, y, w, h, parent, menu, inst, param) : 0;
     w32_free_u16(cls, ucls);
     w32_free_u16(title, utit);
     return hw;
 }
 
-BOOL ftlc_DestroyWindow(HWND hw) { w32_init(); return (BOOL)wc1(pDestroyWindow, (uint64_t)hw); }
-BOOL ftlc_ShowWindow(HWND hw, int cmd) { w32_init(); return (BOOL)wc2(pShowWindow, (uint64_t)hw, (uint64_t)(int64_t)cmd); }
-BOOL ftlc_UpdateWindow(HWND hw) { w32_init(); return (BOOL)wc1(pUpdateWindow, (uint64_t)hw); }
-BOOL ftlc_IsWindow(HWND hw) { w32_init(); return (BOOL)wc1(pIsWindow, (uint64_t)hw); }
-BOOL ftlc_IsWindowVisible(HWND hw) { w32_init(); return (BOOL)wc1(pIsWindowVisible, (uint64_t)hw); }
+BOOL ftlc_DestroyWindow(HWND hw) { w32_ui(); return pDestroyWindow ? pDestroyWindow(hw) : 0; }
+BOOL ftlc_ShowWindow(HWND hw, int cmd) { w32_ui(); return pShowWindow ? pShowWindow(hw, cmd) : 0; }
+BOOL ftlc_UpdateWindow(HWND hw) { w32_ui(); return pUpdateWindow ? pUpdateWindow(hw) : 0; }
+BOOL ftlc_IsWindow(HWND hw) { w32_ui(); return pIsWindow ? pIsWindow(hw) : 0; }
+BOOL ftlc_IsWindowVisible(HWND hw) { w32_ui(); return pIsWindowVisible ? pIsWindowVisible(hw) : 0; }
 BOOL ftlc_SetWindowTextW(HWND hw, LPCWSTR t) {
-    w32_init();
+    w32_ui();
     uint16_t *ut = w32_to_u16_alloc(t);
-    BOOL r = (BOOL)wc2(pSetWindowTextW, (uint64_t)hw, (uint64_t)ut);
+    BOOL r = pSetWindowTextW ? pSetWindowTextW(hw, ut) : 0;
     w32_free_u16(t, ut);
     return r;
 }
@@ -680,12 +571,12 @@ BOOL ftlc_SetWindowTextW(HWND hw, LPCWSTR t) {
 // wchar_t, so decode surrogate pairs into code points. Returns the number of
 // wchar_t written, not counting the terminating NUL.
 int ftlc_GetWindowTextW(HWND hw, LPWSTR buf, int max) {
-    w32_init();
-    if (!buf || max <= 0) return 0;
+    w32_ui();
+    if (!buf || max <= 0 || !pGetWindowTextW) return 0;
     uint16_t *tmp = (uint16_t *)malloc((size_t)max * sizeof(uint16_t));
     if (!tmp) { buf[0] = 0; return 0; }
     tmp[0] = 0;
-    int n = (int)wc3(pGetWindowTextW, (uint64_t)hw, (uint64_t)tmp, (uint64_t)(uint32_t)max);
+    int n = pGetWindowTextW(hw, tmp, max);
     if (n < 0) n = 0;
     if (n > max - 1) n = max - 1;
     int j = 0;
@@ -704,69 +595,67 @@ int ftlc_GetWindowTextW(HWND hw, LPWSTR buf, int max) {
     free(tmp);
     return j;
 }
-LRESULT ftlc_DefWindowProcW(HWND hw, UINT m, WPARAM w, LPARAM l) { w32_init(); return (LRESULT)wc4(pDefWindowProcW, (uint64_t)hw, m, w, (uint64_t)l); }
-LRESULT ftlc_SendMessageW(HWND hw, UINT m, WPARAM w, LPARAM l) { w32_init(); return (LRESULT)wc4(pSendMessageW, (uint64_t)hw, m, w, (uint64_t)l); }
-BOOL ftlc_PeekMessageW(LPMSG m, HWND hw, UINT mn, UINT mx, UINT rm) { w32_init(); return (BOOL)wc5(pPeekMessageW, (uint64_t)m, (uint64_t)hw, mn, mx, rm); }
-BOOL ftlc_TranslateMessage(const MSG *m) { w32_init(); return (BOOL)wc1(pTranslateMessage, (uint64_t)m); }
-LRESULT ftlc_DispatchMessageW(const MSG *m) { w32_init(); return (LRESULT)wc1(pDispatchMessageW, (uint64_t)m); }
-LONG ftlc_GetWindowLongW(HWND hw, int idx) { w32_init(); return (LONG)wc2(pGetWindowLongW, (uint64_t)hw, (uint64_t)(int64_t)idx); }
-LONG ftlc_SetWindowLongW(HWND hw, int idx, LONG v) { w32_init(); return (LONG)wc3(pSetWindowLongW, (uint64_t)hw, (uint64_t)(int64_t)idx, (uint64_t)(int64_t)v); }
-LONG_PTR ftlc_GetWindowLongPtrW(HWND hw, int idx) { w32_init(); return (LONG_PTR)wc2(pGetWindowLongPtrW, (uint64_t)hw, (uint64_t)(int64_t)idx); }
-LONG_PTR ftlc_SetWindowLongPtrW(HWND hw, int idx, LONG_PTR v) { w32_init(); return (LONG_PTR)wc3(pSetWindowLongPtrW, (uint64_t)hw, (uint64_t)(int64_t)idx, (uint64_t)v); }
-BOOL ftlc_GetClientRect(HWND hw, LPRECT r) { w32_init(); return (BOOL)wc2(pGetClientRect, (uint64_t)hw, (uint64_t)r); }
-BOOL ftlc_AdjustWindowRect(LPRECT r, DWORD st, BOOL m) { w32_init(); return (BOOL)wc3(pAdjustWindowRect, (uint64_t)r, st, m); }
-BOOL ftlc_ClientToScreen(HWND hw, LPPOINT p) { w32_init(); return (BOOL)wc2(pClientToScreen, (uint64_t)hw, (uint64_t)p); }
-BOOL ftlc_ScreenToClient(HWND hw, LPPOINT p) { w32_init(); return (BOOL)wc2(pScreenToClient, (uint64_t)hw, (uint64_t)p); }
-BOOL ftlc_SetWindowPos(HWND hw, HWND a, int x, int y, int cx, int cy, UINT fl) { w32_init(); return (BOOL)wc7(pSetWindowPos, (uint64_t)hw, (uint64_t)a, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y, (uint64_t)(int64_t)cx, (uint64_t)(int64_t)cy, fl); }
-BOOL ftlc_GetWindowPlacement(HWND hw, WINDOWPLACEMENT *wp) { w32_init(); return (BOOL)wc2(pGetWindowPlacement, (uint64_t)hw, (uint64_t)wp); }
-BOOL ftlc_SetWindowPlacement(HWND hw, const WINDOWPLACEMENT *wp) { w32_init(); return (BOOL)wc2(pSetWindowPlacement, (uint64_t)hw, (uint64_t)wp); }
-HMONITOR ftlc_MonitorFromWindow(HWND hw, DWORD fl) { w32_init(); return (HMONITOR)wc2(pMonitorFromWindow, (uint64_t)hw, fl); }
-BOOL ftlc_GetMonitorInfoW(HMONITOR m, LPMONITORINFO mi) { w32_init(); return (BOOL)wc2(pGetMonitorInfoW, (uint64_t)m, (uint64_t)mi); }
+LRESULT ftlc_DefWindowProcW(HWND hw, UINT m, WPARAM w, LPARAM l) { w32_ui(); return pDefWindowProcW ? pDefWindowProcW(hw, m, w, l) : 0; }
+LRESULT ftlc_SendMessageW(HWND hw, UINT m, WPARAM w, LPARAM l) { w32_ui(); return pSendMessageW ? pSendMessageW(hw, m, w, l) : 0; }
+BOOL ftlc_PeekMessageW(LPMSG m, HWND hw, UINT mn, UINT mx, UINT rm) { w32_ui(); return pPeekMessageW ? pPeekMessageW(m, hw, mn, mx, rm) : 0; }
+BOOL ftlc_TranslateMessage(const MSG *m) { w32_ui(); return pTranslateMessage ? pTranslateMessage(m) : 0; }
+LRESULT ftlc_DispatchMessageW(const MSG *m) { w32_ui(); return pDispatchMessageW ? pDispatchMessageW(m) : 0; }
+LONG ftlc_GetWindowLongW(HWND hw, int idx) { w32_ui(); return pGetWindowLongW ? pGetWindowLongW(hw, idx) : 0; }
+LONG ftlc_SetWindowLongW(HWND hw, int idx, LONG v) { w32_ui(); return pSetWindowLongW ? pSetWindowLongW(hw, idx, v) : 0; }
+LONG_PTR ftlc_GetWindowLongPtrW(HWND hw, int idx) { w32_ui(); return pGetWindowLongPtrW ? pGetWindowLongPtrW(hw, idx) : 0; }
+LONG_PTR ftlc_SetWindowLongPtrW(HWND hw, int idx, LONG_PTR v) { w32_ui(); return pSetWindowLongPtrW ? pSetWindowLongPtrW(hw, idx, v) : 0; }
+BOOL ftlc_GetClientRect(HWND hw, LPRECT r) { w32_ui(); return pGetClientRect ? pGetClientRect(hw, r) : 0; }
+BOOL ftlc_AdjustWindowRect(LPRECT r, DWORD st, BOOL m) { w32_ui(); return pAdjustWindowRect ? pAdjustWindowRect(r, st, m) : 0; }
+BOOL ftlc_ClientToScreen(HWND hw, LPPOINT p) { w32_ui(); return pClientToScreen ? pClientToScreen(hw, p) : 0; }
+BOOL ftlc_ScreenToClient(HWND hw, LPPOINT p) { w32_ui(); return pScreenToClient ? pScreenToClient(hw, p) : 0; }
+BOOL ftlc_SetWindowPos(HWND hw, HWND a, int x, int y, int cx, int cy, UINT fl) { w32_ui(); return pSetWindowPos ? pSetWindowPos(hw, a, x, y, cx, cy, fl) : 0; }
+BOOL ftlc_GetWindowPlacement(HWND hw, WINDOWPLACEMENT *wp) { w32_ui(); return pGetWindowPlacement ? pGetWindowPlacement(hw, wp) : 0; }
+BOOL ftlc_SetWindowPlacement(HWND hw, const WINDOWPLACEMENT *wp) { w32_ui(); return pSetWindowPlacement ? pSetWindowPlacement(hw, wp) : 0; }
+HMONITOR ftlc_MonitorFromWindow(HWND hw, DWORD fl) { w32_ui(); return pMonitorFromWindow ? pMonitorFromWindow(hw, fl) : 0; }
+BOOL ftlc_GetMonitorInfoW(HMONITOR m, LPMONITORINFO mi) { w32_ui(); return pGetMonitorInfoW ? pGetMonitorInfoW(m, mi) : 0; }
 BOOL ftlc_EnumDisplaySettingsW(LPCWSTR dev, DWORD mode, DEVMODEW *dm) {
-    w32_init();
+    w32_ui();
     uint16_t *ud = w32_to_u16_alloc(dev);
-    BOOL r = (BOOL)wc3(pEnumDisplaySettingsW, (uint64_t)ud, mode, (uint64_t)dm);
+    BOOL r = pEnumDisplaySettingsW ? pEnumDisplaySettingsW(ud, mode, dm) : 0;
     w32_free_u16(dev, ud);
     return r;
 }
-BOOL ftlc_ClipCursor(const RECT *r) { w32_init(); return (BOOL)wc1(pClipCursor, (uint64_t)r); }
-int ftlc_ShowCursor(BOOL s) { w32_init(); return (int)wc1(pShowCursor, s); }
-BOOL ftlc_SetCursorPos(int x, int y) { w32_init(); return (BOOL)wc2(pSetCursorPos, (uint64_t)(int64_t)x, (uint64_t)(int64_t)y); }
+BOOL ftlc_ClipCursor(const RECT *r) { w32_ui(); return pClipCursor ? pClipCursor(r) : 0; }
+int ftlc_ShowCursor(BOOL s) { w32_ui(); return pShowCursor ? pShowCursor(s) : 0; }
+BOOL ftlc_SetCursorPos(int x, int y) { w32_ui(); return pSetCursorPos ? pSetCursorPos(x, y) : 0; }
 HCURSOR ftlc_LoadCursorW(HINSTANCE inst, LPCWSTR n) {
-    w32_init();
+    w32_ui();
     uint16_t *un = w32_to_u16_alloc(n);
-    HCURSOR c = (HCURSOR)wc2(pLoadCursorW, (uint64_t)inst, (uint64_t)un);
+    HCURSOR c = pLoadCursorW ? pLoadCursorW(inst, un) : 0;
     w32_free_u16(n, un);
     return c;
 }
-BOOL ftlc_TrackMouseEvent(LPTRACKMOUSEEVENT t) { w32_init(); return (BOOL)wc1(pTrackMouseEvent, (uint64_t)t); }
-HDC ftlc_BeginPaint(HWND hw, LPPAINTSTRUCT ps) { w32_init(); return (HDC)wc2(pBeginPaint, (uint64_t)hw, (uint64_t)ps); }
-BOOL ftlc_EndPaint(HWND hw, const PAINTSTRUCT *ps) { w32_init(); return (BOOL)wc2(pEndPaint, (uint64_t)hw, (uint64_t)ps); }
-HDC ftlc_GetDC(HWND hw) { w32_init(); return (HDC)wc1(pGetDC, (uint64_t)hw); }
-int ftlc_ReleaseDC(HWND hw, HDC dc) { w32_init(); return (int)wc2(pReleaseDC, (uint64_t)hw, (uint64_t)dc); }
-int ftlc_FillRect(HDC dc, const RECT *r, HBRUSH br) { w32_init(); return (int)wc3(pFillRect, (uint64_t)dc, (uint64_t)r, (uint64_t)br); }
-HGDIOBJ ftlc_GetStockObject(int i) { w32_init(); return (HGDIOBJ)wc1(pGetStockObject, (uint64_t)(int64_t)i); }
+BOOL ftlc_TrackMouseEvent(LPTRACKMOUSEEVENT t) { w32_ui(); return pTrackMouseEvent ? pTrackMouseEvent(t) : 0; }
+HDC ftlc_BeginPaint(HWND hw, LPPAINTSTRUCT ps) { w32_ui(); return pBeginPaint ? pBeginPaint(hw, ps) : 0; }
+BOOL ftlc_EndPaint(HWND hw, const PAINTSTRUCT *ps) { w32_ui(); return pEndPaint ? pEndPaint(hw, ps) : 0; }
+HDC ftlc_GetDC(HWND hw) { w32_ui(); return pGetDC ? pGetDC(hw) : 0; }
+int ftlc_ReleaseDC(HWND hw, HDC dc) { w32_ui(); return pReleaseDC ? pReleaseDC(hw, dc) : 0; }
+int ftlc_FillRect(HDC dc, const RECT *r, HBRUSH br) { w32_ui(); return pFillRect ? pFillRect(dc, r, br) : 0; }
+HGDIOBJ ftlc_GetStockObject(int i) { w32_ui(); return pGetStockObject ? pGetStockObject(i) : 0; }
 int ftlc_StretchDIBits(HDC dc, int dx, int dy, int dw, int dh, int sx, int sy, int sw, int sh, const void *bits, const BITMAPINFO *bmi, UINT u, DWORD rop) {
-    w32_init();
-    return (int)wc13(pStretchDIBits, (uint64_t)dc, (uint64_t)(int64_t)dx, (uint64_t)(int64_t)dy, (uint64_t)(int64_t)dw, (uint64_t)(int64_t)dh,
-                     (uint64_t)(int64_t)sx, (uint64_t)(int64_t)sy, (uint64_t)(int64_t)sw, (uint64_t)(int64_t)sh,
-                     (uint64_t)bits, (uint64_t)bmi, u, rop);
+    w32_ui();
+    return pStretchDIBits ? pStretchDIBits(dc, dx, dy, dw, dh, sx, sy, sw, sh, bits, bmi, u, rop) : 0;
 }
-BOOL ftlc_GetPointerInfo(UINT32 id, POINTER_INFO *info) { w32_init(); return (BOOL)wc2(pGetPointerInfo, id, (uint64_t)info); }
-BOOL ftlc_GetPointerTouchInfo(UINT32 id, POINTER_TOUCH_INFO *info) { w32_init(); return (BOOL)wc2(pGetPointerTouchInfo, id, (uint64_t)info); }
-BOOL ftlc_GetPointerPenInfo(UINT32 id, POINTER_PEN_INFO *info) { w32_init(); return (BOOL)wc2(pGetPointerPenInfo, id, (uint64_t)info); }
-HIMC ftlc_ImmGetContext(HWND hw) { w32_init(); return (HIMC)wc1(pImmGetContext, (uint64_t)hw); }
-BOOL ftlc_ImmReleaseContext(HWND hw, HIMC hc) { w32_init(); return (BOOL)wc2(pImmReleaseContext, (uint64_t)hw, (uint64_t)hc); }
+BOOL ftlc_GetPointerInfo(UINT32 id, POINTER_INFO *info) { w32_ui(); return pGetPointerInfo ? pGetPointerInfo(id, info) : 0; }
+BOOL ftlc_GetPointerTouchInfo(UINT32 id, POINTER_TOUCH_INFO *info) { w32_ui(); return pGetPointerTouchInfo ? pGetPointerTouchInfo(id, info) : 0; }
+BOOL ftlc_GetPointerPenInfo(UINT32 id, POINTER_PEN_INFO *info) { w32_ui(); return pGetPointerPenInfo ? pGetPointerPenInfo(id, info) : 0; }
+HIMC ftlc_ImmGetContext(HWND hw) { w32_ui(); return pImmGetContext ? pImmGetContext(hw) : 0; }
+BOOL ftlc_ImmReleaseContext(HWND hw, HIMC hc) { w32_ui(); return pImmReleaseContext ? pImmReleaseContext(hw, hc) : 0; }
 LONG ftlc_ImmGetCompositionStringW(HIMC hc, DWORD idx, LPVOID buf, DWORD len) {
-    w32_init();
+    w32_ui();
     if (!pImmGetCompositionStringW) return 0;
-    LONG u16_bytes = (LONG)wc4(pImmGetCompositionStringW, (uint64_t)hc, idx, 0, 0);
+    LONG u16_bytes = pImmGetCompositionStringW(hc, idx, 0, 0);
     if (u16_bytes <= 0) return u16_bytes;
     LONG w32_bytes = (u16_bytes / 2) * (LONG)sizeof(wchar_t);
     if (!buf || len == 0) return w32_bytes;
     uint16_t *tmp = (uint16_t *)malloc((size_t)u16_bytes);
     if (!tmp) return 0;
-    LONG got = (LONG)wc4(pImmGetCompositionStringW, (uint64_t)hc, idx, (uint64_t)tmp, (DWORD)u16_bytes);
+    LONG got = pImmGetCompositionStringW(hc, idx, tmp, (DWORD)u16_bytes);
     if (got <= 0) { free(tmp); return 0; }
     LONG chars = got / 2;
     LONG max_chars = (LONG)(len / sizeof(wchar_t));
@@ -776,44 +665,49 @@ LONG ftlc_ImmGetCompositionStringW(HIMC hc, DWORD idx, LPVOID buf, DWORD len) {
     free(tmp);
     return chars * (LONG)sizeof(wchar_t);
 }
-NTSTATUS ftlc_BCryptGenRandom(void *alg, PUCHAR buf, ULONG cb, ULONG fl) { w32_init(); return (NTSTATUS)wc4(pBCryptGenRandom, (uint64_t)alg, (uint64_t)buf, cb, fl); }
+NTSTATUS ftlc_BCryptGenRandom(void *alg, PUCHAR buf, ULONG cb, ULONG fl) { w32_bcr(); return pBCryptGenRandom ? pBCryptGenRandom(alg, buf, cb, fl) : -1; }
 
 // ---------------------------------------------------------------------------
-// 9. Winsock2 wrappers
+// 5. Winsock2 wrappers
 // ---------------------------------------------------------------------------
-int ftlc_WSAStartup(uint16_t v, WSADATA *d) { w32_init(); return (int)wc2(pWSAStartup, v, (uint64_t)d); }
-int ftlc_WSAGetLastError(void) { w32_init(); return (int)wc0(pWSAGetLastError); }
-void ftlc_WSASetLastError(int e) { w32_init(); wc1(pWSASetLastError, (uint64_t)(int64_t)e); }
-SOCKET ftlc_WSASocketW(int af, int ty, int pr, void *pi, uint32_t g, uint32_t fl) { w32_init(); return (SOCKET)wc6(pWSASocketW, (uint64_t)(int64_t)af, (uint64_t)(int64_t)ty, (uint64_t)(int64_t)pr, (uint64_t)pi, g, fl); }
-int ftlc_WSAPoll(WSAPOLLFD *fa, uint32_t fds, int to) { w32_init(); return (int)wc3(pWSAPoll, (uint64_t)fa, fds, (uint64_t)(int64_t)to); }
-int ftlc_closesocket(SOCKET s) { w32_init(); return (int)wc1(pclosesocket, s); }
-int ftlc_ioctlsocket(SOCKET s, long cmd, unsigned long *argp) { w32_init(); uint32_t v = argp ? (uint32_t)*argp : 0; int r = (int)wc3(pioctlsocket, s, (uint32_t)cmd, (uint64_t)&v); if (argp) *argp = v; return r; }
-int ftlc_bind(SOCKET s, const struct sockaddr *n, int l) { w32_init(); return (int)wc3(pbind, s, (uint64_t)n, (uint64_t)(int64_t)l); }
-int ftlc_listen(SOCKET s, int b) { w32_init(); return (int)wc2(plisten, s, (uint64_t)(int64_t)b); }
-SOCKET ftlc_accept(SOCKET s, struct sockaddr *a, int *l) { w32_init(); return (SOCKET)wc3(paccept, s, (uint64_t)a, (uint64_t)l); }
-int ftlc_connect(SOCKET s, const struct sockaddr *n, int l) { w32_init(); return (int)wc3(pconnect, s, (uint64_t)n, (uint64_t)(int64_t)l); }
-int ftlc_send(SOCKET s, const char *b, int l, int f) { w32_init(); return (int)wc4(psend, s, (uint64_t)b, (uint64_t)(int64_t)l, (uint64_t)(int64_t)f); }
-int ftlc_recv(SOCKET s, char *b, int l, int f) { w32_init(); return (int)wc4(precv, s, (uint64_t)b, (uint64_t)(int64_t)l, (uint64_t)(int64_t)f); }
-int ftlc_sendto(SOCKET s, const char *b, int l, int f, const struct sockaddr *to, int tl) { w32_init(); return (int)wc6(psendto, s, (uint64_t)b, (uint64_t)(int64_t)l, (uint64_t)(int64_t)f, (uint64_t)to, (uint64_t)(int64_t)tl); }
-int ftlc_recvfrom(SOCKET s, char *b, int l, int f, struct sockaddr *fr, int *fl) { w32_init(); return (int)wc6(precvfrom, s, (uint64_t)b, (uint64_t)(int64_t)l, (uint64_t)(int64_t)f, (uint64_t)fr, (uint64_t)fl); }
-int getsockname(SOCKET s, struct sockaddr *n, int *l) { w32_init(); return (int)wc3(pgetsockname, s, (uint64_t)n, (uint64_t)l); }
-int ftlc_getpeername(SOCKET s, struct sockaddr *n, int *l) { w32_init(); return (int)wc3(pgetpeername, s, (uint64_t)n, (uint64_t)l); }
-int ftlc_setsockopt(SOCKET s, int lv, int on, const char *ov, int ol) { w32_init(); return (int)wc5(psetsockopt, s, (uint64_t)(int64_t)lv, (uint64_t)(int64_t)on, (uint64_t)ov, (uint64_t)(int64_t)ol); }
-int ftlc_getsockopt(SOCKET s, int lv, int on, char *ov, int *ol) { w32_init(); return (int)wc5(pgetsockopt, s, (uint64_t)(int64_t)lv, (uint64_t)(int64_t)on, (uint64_t)ov, (uint64_t)ol); }
-int ftlc_shutdown(SOCKET s, int h) { w32_init(); return (int)wc2(pshutdown, s, (uint64_t)(int64_t)h); }
-int ftlc_getaddrinfo(const char *n, const char *s, const struct addrinfo *h, struct addrinfo **r) { w32_init(); return (int)wc4(pgetaddrinfo, (uint64_t)n, (uint64_t)s, (uint64_t)h, (uint64_t)r); }
-void ftlc_freeaddrinfo(struct addrinfo *r) { w32_init(); wc1(pfreeaddrinfo, (uint64_t)r); }
-const char *ftlc_inet_ntop(int af, const void *src, char *dst, size_t sz) { w32_init(); return (const char *)wc4(pinet_ntop, (uint64_t)(int64_t)af, (uint64_t)src, (uint64_t)dst, sz); }
-int ftlc_inet_pton(int af, const char *src, void *dst) { w32_init(); return (int)wc3(pinet_pton, (uint64_t)(int64_t)af, (uint64_t)src, (uint64_t)dst); }
+int ftlc_WSAStartup(uint16_t v, WSADATA *d) { w32_ws2(); return pWSAStartup ? pWSAStartup(v, d) : -1; }
+int ftlc_WSAGetLastError(void) { w32_ws2(); return pWSAGetLastError ? pWSAGetLastError() : 0; }
+void ftlc_WSASetLastError(int e) { w32_ws2(); if (pWSASetLastError) pWSASetLastError(e); }
+SOCKET ftlc_WSASocketW(int af, int ty, int pr, void *pi, uint32_t g, uint32_t fl) { w32_ws2(); return pWSASocketW ? pWSASocketW(af, ty, pr, pi, g, fl) : INVALID_SOCKET; }
+int ftlc_WSAPoll(WSAPOLLFD *fa, uint32_t fds, int to) { w32_ws2(); return pWSAPoll ? pWSAPoll(fa, fds, to) : SOCKET_ERROR; }
+int ftlc_closesocket(SOCKET s) { w32_ws2(); return pclosesocket ? pclosesocket(s) : SOCKET_ERROR; }
+int ftlc_ioctlsocket(SOCKET s, long cmd, unsigned long *argp) {
+    w32_ws2();
+    uint32_t v = argp ? (uint32_t)*argp : 0;
+    int r = pioctlsocket ? pioctlsocket(s, (uint32_t)cmd, &v) : SOCKET_ERROR;
+    if (argp) *argp = v;
+    return r;
+}
+int ftlc_bind(SOCKET s, const struct sockaddr *n, int l) { w32_ws2(); return pbind ? pbind(s, n, l) : SOCKET_ERROR; }
+int ftlc_listen(SOCKET s, int b) { w32_ws2(); return plisten ? plisten(s, b) : SOCKET_ERROR; }
+SOCKET ftlc_accept(SOCKET s, struct sockaddr *a, int *l) { w32_ws2(); return paccept ? paccept(s, a, l) : INVALID_SOCKET; }
+int ftlc_connect(SOCKET s, const struct sockaddr *n, int l) { w32_ws2(); return pconnect ? pconnect(s, n, l) : SOCKET_ERROR; }
+int ftlc_send(SOCKET s, const char *b, int l, int f) { w32_ws2(); return psend ? psend(s, b, l, f) : SOCKET_ERROR; }
+int ftlc_recv(SOCKET s, char *b, int l, int f) { w32_ws2(); return precv ? precv(s, b, l, f) : SOCKET_ERROR; }
+int ftlc_sendto(SOCKET s, const char *b, int l, int f, const struct sockaddr *to, int tl) { w32_ws2(); return psendto ? psendto(s, b, l, f, to, tl) : SOCKET_ERROR; }
+int ftlc_recvfrom(SOCKET s, char *b, int l, int f, struct sockaddr *fr, int *fl) { w32_ws2(); return precvfrom ? precvfrom(s, b, l, f, fr, fl) : SOCKET_ERROR; }
+int getsockname(SOCKET s, struct sockaddr *n, int *l) { w32_ws2(); return pgetsockname ? pgetsockname(s, n, l) : SOCKET_ERROR; }
+int ftlc_getpeername(SOCKET s, struct sockaddr *n, int *l) { w32_ws2(); return pgetpeername ? pgetpeername(s, n, l) : SOCKET_ERROR; }
+int ftlc_setsockopt(SOCKET s, int lv, int on, const char *ov, int ol) { w32_ws2(); return psetsockopt ? psetsockopt(s, lv, on, ov, ol) : SOCKET_ERROR; }
+int ftlc_getsockopt(SOCKET s, int lv, int on, char *ov, int *ol) { w32_ws2(); return pgetsockopt ? pgetsockopt(s, lv, on, ov, ol) : SOCKET_ERROR; }
+int ftlc_shutdown(SOCKET s, int h) { w32_ws2(); return pshutdown ? pshutdown(s, h) : SOCKET_ERROR; }
+int ftlc_getaddrinfo(const char *n, const char *s, const struct addrinfo *h, struct addrinfo **r) { w32_ws2(); return pgetaddrinfo ? pgetaddrinfo(n, s, h, r) : -1; }
+void ftlc_freeaddrinfo(struct addrinfo *r) { w32_ws2(); if (pfreeaddrinfo) pfreeaddrinfo(r); }
+const char *ftlc_inet_ntop(int af, const void *src, char *dst, size_t sz) { w32_ws2(); return pinet_ntop ? pinet_ntop(af, src, dst, sz) : 0; }
+int ftlc_inet_pton(int af, const char *src, void *dst) { w32_ws2(); return pinet_pton ? pinet_pton(af, src, dst) : -1; }
 uint32_t ftlc_htonl(uint32_t x) { return ((x & 0xFFu) << 24) | ((x & 0xFF00u) << 8) | ((x & 0xFF0000u) >> 8) | ((x >> 24) & 0xFFu); }
 uint16_t ftlc_htons(uint16_t x) { return (uint16_t)(((x & 0xFFu) << 8) | ((x >> 8) & 0xFFu)); }
 uint32_t ftlc_ntohl(uint32_t x) { return ftlc_htonl(x); }
 uint16_t ftlc_ntohs(uint16_t x) { return ftlc_htons(x); }
 
 // ---------------------------------------------------------------------------
-// UCRT errno -> FTLC errno. Calls into the UCRT set the UCRT's own errno,
-// which FTLC's libc never sees, so failing wrappers copy it across, mapping
-// the values that differ between the UCRT and FTLC's Linux-numbered errno.
+// 6. UCRT errno / O_* flag translation and CRT wrappers
+// ---------------------------------------------------------------------------
 static int ftlc_errno_from_ucrt(int e) {
     switch (e) {
     case 36: return 35;   // EDEADLK
@@ -851,7 +745,7 @@ static int ftlc_errno_from_ucrt(int e) {
     }
 }
 static void ftlc_sync_errno(void) {
-    if (p_errno) errno = ftlc_errno_from_ucrt(*(int *)(uintptr_t)wc0(p_errno));
+    if (p_errno) errno = ftlc_errno_from_ucrt(*p_errno());
 }
 // FTLC's <fcntl.h> is the Linux one (O_CREAT 0100, O_EXCL 0200, O_APPEND
 // 02000, O_NONBLOCK 04000); the UCRT _open wants its own values.
@@ -865,9 +759,6 @@ static int ftlc_ucrt_oflags(int f) {
     return o;
 }
 
-// ---------------------------------------------------------------------------
-// 10. CRT wrappers (UCRT + pure-C helpers)
-// ---------------------------------------------------------------------------
 char *ftlc_strdup(const char *s) {
     if (!s) return 0;
     size_t n = strlen(s) + 1;
@@ -886,36 +777,35 @@ int ftlc_fileno(FILE *stream) {
     return -1;
 }
 int ftlc_open(const char *path, int oflag, ...) {
-    w32_init();
+    w32_crt();
     int pmode = 0;
     // Linux O_CREAT is 0100; _O_CREAT is accepted too for callers using MSVC names.
     if (oflag & (0x0040 | _O_CREAT)) {
         va_list ap; va_start(ap, oflag); pmode = va_arg(ap, int); va_end(ap);
     }
-    int fd = (int)wc3(p_open, (uint64_t)path, (uint64_t)(int64_t)ftlc_ucrt_oflags(oflag), (uint64_t)(int64_t)pmode);
+    int fd = p_open ? p_open(path, ftlc_ucrt_oflags(oflag), pmode) : -1;
     if (fd < 0) ftlc_sync_errno();
     return fd;
 }
-
-int ftlc_close(int fd) { w32_init(); int r = (int)wc1(p_close, (uint64_t)(int64_t)fd); if (r < 0) ftlc_sync_errno(); return r; }
-int ftlc_read(int fd, void *buf, unsigned int c) { w32_init(); int r = (int)wc3(p_read, (uint64_t)(int64_t)fd, (uint64_t)buf, c); if (r < 0) ftlc_sync_errno(); return r; }
-int ftlc_write(int fd, const void *buf, unsigned int c) { w32_init(); int r = (int)wc3(p_write, (uint64_t)(int64_t)fd, (uint64_t)buf, c); if (r < 0) ftlc_sync_errno(); return r; }
-int64_t ftlc_lseeki64(int fd, int64_t off, int orig) { w32_init(); int64_t r = (int64_t)wc3(p_lseeki64, (uint64_t)(int64_t)fd, (uint64_t)off, (uint64_t)(int64_t)orig); if (r < 0) ftlc_sync_errno(); return r; }
-int64_t ftlc_telli64(int fd) { w32_init(); int64_t r = (int64_t)wc1(p_telli64, (uint64_t)(int64_t)fd); if (r < 0) ftlc_sync_errno(); return r; }
-intptr_t ftlc_get_osfhandle(int fd) { w32_init(); return (intptr_t)wc1(p_get_osfhandle, (uint64_t)(int64_t)fd); }
-int ftlc_open_osfhandle(intptr_t h, int fl) { w32_init(); return (int)wc2(p_open_osfhandle, (uint64_t)h, (uint64_t)(int64_t)fl); }
-int ftlc_pipe(int *pfds, unsigned int psz, int tm) { w32_init(); int r = (int)wc3(p_pipe, (uint64_t)pfds, psz, (uint64_t)(int64_t)tm); if (r < 0) ftlc_sync_errno(); return r; }
-int ftlc_dup(int fd) { w32_init(); int r = (int)wc1(p_dup, (uint64_t)(int64_t)fd); if (r < 0) ftlc_sync_errno(); return r; }
-int ftlc_dup2(int f1, int f2) { w32_init(); int r = (int)wc2(p_dup2, (uint64_t)(int64_t)f1, (uint64_t)(int64_t)f2); if (r < 0) ftlc_sync_errno(); return r; }
-int ftlc_isatty(int fd) { w32_init(); return (int)wc1(p_isatty, (uint64_t)(int64_t)fd); }
-int ftlc_setmode(int fd, int m) { w32_init(); int r = (int)wc2(p_setmode, (uint64_t)(int64_t)fd, (uint64_t)(int64_t)m); if (r < 0) ftlc_sync_errno(); return r; }
-int ftlc_setmaxstdio(int m) { w32_init(); return (int)wc1(p_setmaxstdio, (uint64_t)(int64_t)m); }
-int ftlc_access(const char *p, int m) { w32_init(); int r = (int)wc2(p_access, (uint64_t)p, (uint64_t)(int64_t)m); if (r < 0) ftlc_sync_errno(); return r; }
-int ftlc_unlink(const char *p) { w32_init(); int r = (int)wc1(p_unlink, (uint64_t)p); if (r < 0) ftlc_sync_errno(); return r; }
-int ftlc_putenv_s(const char *n, const char *v) { w32_init(); return (int)wc2(p_putenv_s, (uint64_t)n, (uint64_t)v); }
-int ftlc_mkdir(const char *p) { w32_init(); int r = (int)wc1(p_mkdir, (uint64_t)p); if (r < 0) ftlc_sync_errno(); return r; }
-int ftlc_chdir(const char *p) { w32_init(); int r = (int)wc1(p_chdir, (uint64_t)p); if (r < 0) ftlc_sync_errno(); return r; }
-char *ftlc_getcwd(char *b, int m) { w32_init(); return (char *)wc2(p_getcwd, (uint64_t)b, (uint64_t)(int64_t)m); }
-int ftlc_getpid(void) { w32_init(); return (int)wc0(p_getpid); }
-int _fstat64(int fd, struct _stat64 *st) { w32_init(); int r = (int)wc2(p_fstat64, (uint64_t)(int64_t)fd, (uint64_t)st); if (r < 0) ftlc_sync_errno(); return r; }
-int _stat64(const char *p, struct _stat64 *st) { w32_init(); int r = (int)wc2(p_stat64, (uint64_t)p, (uint64_t)st); if (r < 0) ftlc_sync_errno(); return r; }
+int ftlc_close(int fd) { w32_crt(); int r = p_close ? p_close(fd) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+int ftlc_read(int fd, void *buf, unsigned int c) { w32_crt(); int r = p_read ? p_read(fd, buf, c) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+int ftlc_write(int fd, const void *buf, unsigned int c) { w32_crt(); int r = p_write ? p_write(fd, buf, c) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+int64_t ftlc_lseeki64(int fd, int64_t off, int orig) { w32_crt(); int64_t r = p_lseeki64 ? p_lseeki64(fd, off, orig) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+int64_t ftlc_telli64(int fd) { w32_crt(); int64_t r = p_telli64 ? p_telli64(fd) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+intptr_t ftlc_get_osfhandle(int fd) { w32_crt(); return p_get_osfhandle ? p_get_osfhandle(fd) : -1; }
+int ftlc_open_osfhandle(intptr_t h, int fl) { w32_crt(); return p_open_osfhandle ? p_open_osfhandle(h, fl) : -1; }
+int ftlc_pipe(int *pfds, unsigned int psz, int tm) { w32_crt(); int r = p_pipe ? p_pipe(pfds, psz, tm) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+int ftlc_dup(int fd) { w32_crt(); int r = p_dup ? p_dup(fd) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+int ftlc_dup2(int f1, int f2) { w32_crt(); int r = p_dup2 ? p_dup2(f1, f2) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+int ftlc_isatty(int fd) { w32_crt(); return p_isatty ? p_isatty(fd) : 0; }
+int ftlc_setmode(int fd, int m) { w32_crt(); int r = p_setmode ? p_setmode(fd, m) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+int ftlc_setmaxstdio(int m) { w32_crt(); return p_setmaxstdio ? p_setmaxstdio(m) : -1; }
+int ftlc_access(const char *p, int m) { w32_crt(); int r = p_access ? p_access(p, m) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+int ftlc_unlink(const char *p) { w32_crt(); int r = p_unlink ? p_unlink(p) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+int ftlc_putenv_s(const char *n, const char *v) { w32_crt(); return p_putenv_s ? p_putenv_s(n, v) : -1; }
+int ftlc_mkdir(const char *p) { w32_crt(); int r = p_mkdir ? p_mkdir(p) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+int ftlc_chdir(const char *p) { w32_crt(); int r = p_chdir ? p_chdir(p) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+char *ftlc_getcwd(char *b, int m) { w32_crt(); return p_getcwd ? p_getcwd(b, m) : 0; }
+int ftlc_getpid(void) { w32_crt(); return p_getpid ? p_getpid() : 0; }
+int _fstat64(int fd, struct _stat64 *st) { w32_crt(); int r = p_fstat64 ? p_fstat64(fd, st) : -1; if (r < 0) ftlc_sync_errno(); return r; }
+int _stat64(const char *p, struct _stat64 *st) { w32_crt(); int r = p_stat64 ? p_stat64(p, st) : -1; if (r < 0) ftlc_sync_errno(); return r; }

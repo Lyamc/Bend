@@ -80,7 +80,7 @@ static int process_exitfd(pid_t child) {
     kq = -1;
   }
   return kq;
-#elif defined(__linux__) && defined(SYS_pidfd_open) && !defined(__FTLC__)
+#elif defined(__linux__) && defined(SYS_pidfd_open)
   return (int)syscall(SYS_pidfd_open, child, 0);
 #else
   return -1;
@@ -214,7 +214,7 @@ static void process_call(IoWork* w) {
       }
     }
   }
-#if !defined(__APPLE__) && !defined(__ANDROID__) && !defined(__FTLC__)
+#if !defined(__APPLE__) && !defined(__ANDROID__)
   if (p->code == 0) {
     p->code = posix_spawn_file_actions_addclosefrom_np(&actions, 3);
   }
