@@ -5881,6 +5881,9 @@ OUTLINE Term corpus_eval(u64* H, Term t) {
   Term rv[WL_RESW];
   while ((t = work_loop(e, io_stk, t, !io_gpu && pool_size == 1)) != 0) {
     u64 tl = task_tail(t);
+    if (io_gpu) {
+      gpu_debug("corpus_task", term_aux(t), ((u64)FID_T[term_aux(t)].bangs << 32) | (u32)H[tl + 1]);
+    }
     if ((u32)H[tl + 1] != 0) {
       task_deal(H, t, 0, 0, NULL);
       pool_open();
